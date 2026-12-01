@@ -9,8 +9,9 @@ use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     fmt::Debug,
     task::{Context, Poll, Waker},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use connexa::prelude::{
     Multiaddr, PeerId,

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use asynchronous_codec::Framed;
 use connexa::prelude::swarm::handler::{
