@@ -910,7 +910,7 @@ dependencies = [
  "pollable-map 0.1.7",
  "rand 0.10.4",
  "rcgen 0.14.8",
- "rlimit 0.10.2",
+ "rlimit",
  "rustls",
  "send_wrapper 0.6.0",
  "serde",
@@ -4989,15 +4989,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rlimit"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f35ee2729c56bb610f6dba436bf78135f728b7373bdffae2ec815b2d3eb98cc3"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "rtcp"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5079,7 +5070,6 @@ dependencies = [
  "rand 0.10.4",
  "rcgen 0.13.2",
  "reqwest",
- "rlimit 0.11.0",
  "rust-ipns",
  "rust-unixfs",
  "send_wrapper 0.6.0",
