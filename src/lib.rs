@@ -1101,6 +1101,15 @@ impl Ipfs {
         &self,
         key: impl ToRecordKey,
     ) -> Result<BoxStream<'static, Record>, Error> {
+        let key = key.to_record_key();
+        let key = self.resolve_record_key(key.as_ref())?;
+        self.dht_get_record(key).await
+    }
+
+    pub(crate) async fn dht_get_record(
+        &self,
+        key: RecordKey,
+    ) -> Result<BoxStream<'static, Record>, Error> {
         let st = self.connexa.dht().get(key).await?;
         let st = st
             .filter_map(|result| async move { result.ok() })
@@ -1119,21 +1128,22 @@ impl Ipfs {
         value: impl Into<Bytes>,
         quorum: Quorum,
     ) -> Result<(), Error> {
-        let key = key.as_ref();
-
-        let key_str = String::from_utf8_lossy(key);
-
-        let key = if let Ok((prefix, _)) = split_dht_key(&key_str) {
-            if let Some(key_fn) = self.record_key_validator.get(prefix) {
-                key_fn(&key_str)?
-            } else {
-                RecordKey::from(key.to_vec())
-            }
-        } else {
-            RecordKey::from(key.to_vec())
-        };
-
+        let key = self.resolve_record_key(key.as_ref())?;
         self.dht_put_record(key, value, quorum).await
+    }
+
+    fn resolve_record_key(&self, key: &[u8]) -> Result<RecordKey, Error> {
+        if let Ok(key_str) = std::str::from_utf8(key) {
+            let trimmed = key_str.trim();
+            if !trimmed.bytes().any(|b| b < 0x20)
+                && let Ok((prefix, _)) = split_dht_key(trimmed)
+                && let Some(key_fn) = self.record_key_validator.get(prefix)
+            {
+                return key_fn(trimmed);
+            }
+        }
+
+        Ok(RecordKey::from(key.to_vec()))
     }
 
     pub(crate) async fn dht_put_record(
@@ -1579,42 +1589,44 @@ impl IntoAddPeerOpt for Multiaddr {
 pub(crate) fn split_dht_key(key: &str) -> anyhow::Result<(&str, &str)> {
     anyhow::ensure!(!key.is_empty(), "Key cannot be empty");
 
-    let (key, val) = {
-        let data = key
-            .split('/')
-            .filter(|s| !s.trim().is_empty())
-            .collect::<Vec<_>>();
+    let data = key
+        .split('/')
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>();
 
-        anyhow::ensure!(
-            !data.is_empty() && data.len() == 2,
-            "split dats cannot be empty"
-        );
+    anyhow::ensure!(data.len() == 2, "expected key with prefix and value");
 
-        (data[0], data[1])
-    };
-
-    Ok((key, val))
+    Ok((data[0], data[1]))
 }
+
+const LIBP2P_KEY_CODEC: u64 = 0x72;
 
 #[inline]
 pub(crate) fn ipns_to_dht_key<B: AsRef<str>>(key: B) -> anyhow::Result<RecordKey> {
-    let default_ipns_prefix = b"/ipns/";
-
-    let mut key = key.as_ref().trim().to_string();
+    let key = key.as_ref().trim();
 
     anyhow::ensure!(!key.is_empty(), "Key cannot be empty");
 
-    if key.starts_with('1') || key.starts_with('Q') {
-        key.insert(0, 'z');
-    }
+    let peer_id = if let Ok(peer_id) = key.parse::<PeerId>() {
+        peer_id
+    } else {
+        let cid = key
+            .parse::<Cid>()
+            .map_err(|_| anyhow!("Invalid IPNS key: expected a PeerId or libp2p-key CIDv1"))?;
+        anyhow::ensure!(
+            cid.version() == ipld_core::cid::Version::V1 && cid.codec() == LIBP2P_KEY_CODEC,
+            "Invalid IPNS CID: expected CIDv1 with libp2p-key codec (0x72), got {:?} codec 0x{:x}",
+            cid.version(),
+            cid.codec()
+        );
+        PeerId::from_bytes(&cid.hash().to_bytes())
+            .map_err(|e| anyhow!("Invalid IPNS PeerId multihash: {e}"))?
+    };
 
-    let mut data = multibase::decode(key).map(|(_, data)| data)?;
-
-    if data[0] != 0x01 && data[1] != 0x72 {
-        data = [vec![0x01, 0x72], data].concat();
-    }
-
-    data = [default_ipns_prefix.to_vec(), data[2..].to_vec()].concat();
+    let peer_bytes = peer_id.to_bytes();
+    let mut data = Vec::with_capacity(6 + peer_bytes.len());
+    data.extend_from_slice(b"/ipns/");
+    data.extend_from_slice(&peer_bytes);
 
     Ok(data.into())
 }
@@ -1816,5 +1828,73 @@ mod tests {
         assert!(ipfs.is_pinned(cid).await.unwrap());
         ipfs.remove_pin(cid).await.unwrap();
         assert!(!ipfs.is_pinned(cid).await.unwrap());
+    }
+
+    #[test]
+    fn ipns_to_dht_key_accepts_peer_id_and_libp2p_key_cids() {
+        let peer_id = Keypair::generate_ed25519().public().to_peer_id();
+        let expected = RecordKey::from([b"/ipns/".as_slice(), &peer_id.to_bytes()].concat());
+
+        // Legacy base58btc Ed25519 PeerId (12D3KooW...)
+        assert_eq!(ipns_to_dht_key(peer_id.to_base58()).unwrap(), expected);
+
+        // CIDv1 libp2p-key in base36 (k51...) and base32 (bafzaa...)
+        let hash = multihash::Multihash::from_bytes(&peer_id.to_bytes()).unwrap();
+        let cid = Cid::new_v1(LIBP2P_KEY_CODEC, hash);
+        let b36 = cid.to_string_of_base(multibase::Base::Base36Lower).unwrap();
+        let b32 = cid.to_string_of_base(multibase::Base::Base32Lower).unwrap();
+        assert_eq!(ipns_to_dht_key(&b36).unwrap(), expected);
+        assert_eq!(ipns_to_dht_key(&b32).unwrap(), expected);
+
+        // Legacy SHA2-256 base58btc PeerId (Qm...)
+        let qm_peer: PeerId = "QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N"
+            .parse()
+            .unwrap();
+        let qm_expected = RecordKey::from([b"/ipns/".as_slice(), &qm_peer.to_bytes()].concat());
+        assert_eq!(ipns_to_dht_key(qm_peer.to_base58()).unwrap(), qm_expected);
+    }
+
+    #[test]
+    fn ipns_to_dht_key_rejects_short_malformed_and_non_libp2p_key_cids() {
+        for bad in ["", "   ", "f", "f00", "Q", "1", "fdeadbeef", "not-a-key"] {
+            assert!(
+                ipns_to_dht_key(bad).is_err(),
+                "expected error for malformed IPNS key {bad:?}"
+            );
+        }
+
+        // Valid CIDv1 with wrong codec (raw 0x55) must be rejected.
+        let raw_cid = Cid::new_v1(BlockCodec::Raw.into(), Code::Sha2_256.digest(b"hello"));
+        assert!(ipns_to_dht_key(raw_cid.to_string()).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_record_key_handles_string_and_binary_ipns_keys() {
+        let ipfs = crate::builder::DefaultIpfsBuilder::new()
+            .with_default()
+            .enable_memory_transport()
+            .default_record_key_validator()
+            .start()
+            .await
+            .unwrap();
+
+        let peer_id = ipfs.keypair().public().to_peer_id();
+        let binary_key = [b"/ipns/".as_slice(), &peer_id.to_bytes()].concat();
+        let expected = RecordKey::from(binary_key.clone());
+
+        let hash = multihash::Multihash::from_bytes(&peer_id.to_bytes()).unwrap();
+        let cid = Cid::new_v1(LIBP2P_KEY_CODEC, hash);
+        let b36_key = format!(
+            "/ipns/{}",
+            cid.to_string_of_base(multibase::Base::Base36Lower).unwrap()
+        );
+        let b58_key = format!("/ipns/{}", peer_id.to_base58());
+
+        assert_eq!(ipfs.resolve_record_key(b36_key.as_bytes()).unwrap(), expected);
+        assert_eq!(ipfs.resolve_record_key(b58_key.as_bytes()).unwrap(), expected);
+        assert_eq!(ipfs.resolve_record_key(&binary_key).unwrap(), expected);
+        assert!(ipfs.resolve_record_key(b"/ipns/f").is_err());
+
+        ipfs.exit_daemon().await;
     }
 }

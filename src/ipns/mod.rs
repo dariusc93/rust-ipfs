@@ -116,7 +116,7 @@ impl Ipns {
                 }
 
                 let key = ipns_dht_key(peer);
-                let stream = self.ipfs.dht_get(key.clone()).await?;
+                let stream = self.ipfs.dht_get_record(key.clone()).await?;
 
                 let records = stream
                     .filter(|record| futures::future::ready(record.key == key))
