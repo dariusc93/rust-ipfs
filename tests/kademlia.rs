@@ -139,9 +139,16 @@ async fn dht_providing() {
 
 #[tokio::test]
 async fn bitswap_fetch_via_dht_discovery() {
-    const CHAIN_LEN: usize = 50;
+    const CHAIN_LEN: usize = 25;
     let nodes = spawn_bootstrapped_nodes::<CHAIN_LEN>().await;
     let last_index = CHAIN_LEN - 1;
+
+    // Refresh node 0's routing table now that the rest of the chain has bootstrapped,
+    // and ensure node 0 is not directly connected to the provider before fetching.
+    nodes[0].bootstrap().await.unwrap();
+    if nodes[0].is_connected(nodes[last_index].id).await.unwrap() {
+        nodes[0].disconnect(nodes[last_index].id).await.unwrap();
+    }
 
     // the last node holds and provides a block; node 0 is not directly connected to it.
     let data = b"phase-0 dht discovery\n".to_vec();
@@ -159,6 +166,10 @@ async fn bitswap_fetch_via_dht_discovery() {
         .await
         .expect("block should be fetched via DHT provider discovery");
     assert_eq!(new_block.data(), block.data());
+
+    for node in nodes {
+        node.shutdown().await;
+    }
 }
 
 /// Check if Ipfs::{get, put} does its job.

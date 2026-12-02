@@ -16,6 +16,7 @@ use super::message::RequestType;
 
 const REBROADCAST_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_TIMEOUT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
@@ -56,7 +57,9 @@ impl Wantlist {
                 want_type,
                 priority,
                 deadline,
-                discovery_interval: timeout.map(|d| d / 2).unwrap_or(DEFAULT_DISCOVERY_INTERVAL),
+                discovery_interval: timeout
+                    .map(|d| (d / 2).min(MAX_TIMEOUT_DISCOVERY_INTERVAL))
+                    .unwrap_or(DEFAULT_DISCOVERY_INTERVAL),
                 last_discovery: None,
                 has_provider: false,
             });

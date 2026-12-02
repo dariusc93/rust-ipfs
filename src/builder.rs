@@ -22,6 +22,7 @@ use connexa::prelude::swarm::SwarmEvent;
 use connexa::prelude::transport::pnet::PreSharedKey;
 use connexa::prelude::{gossipsub, ping, swarm};
 use connexa::{behaviour, dummy};
+use futures::future::BoxFuture;
 use futures::{StreamExt, stream::FuturesUnordered};
 use ipld_core::cid::Cid;
 use std::collections::{HashMap, HashSet};
@@ -900,31 +901,9 @@ impl<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync + 'static> IpfsBuil
                                 continue;
                             }
                             let connexa = connexa.clone();
+                            let repo = repo.clone();
                             lookups.push(async move {
-                                if let Ok(mut providers) = connexa.dht().get_providers(cid).await {
-                                    let mut deadline =
-                                        futures_timer::Delay::new(Duration::from_secs(10));
-                                    let mut dialed = 0usize;
-                                    loop {
-                                        tokio::select! {
-                                            item = providers.next() => {
-                                                let Some(Ok(set)) = item else { break };
-                                                for peer in set {
-                                                    let opts = crate::DialOpts::peer_id(peer).build();
-                                                    let _ = connexa.swarm().dial(opts).await;
-                                                    dialed += 1;
-                                                    if dialed >= 8 {
-                                                        break;
-                                                    }
-                                                }
-                                                if dialed >= 8 {
-                                                    break;
-                                                }
-                                            }
-                                            _ = &mut deadline => break,
-                                        }
-                                    }
-                                }
+                                discover_and_dial_providers(connexa, repo, cid).await;
                                 cid
                             });
                         }
@@ -969,5 +948,85 @@ impl<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync + 'static> IpfsBuil
         };
 
         Ok(ipfs)
+    }
+}
+
+async fn discover_and_dial_providers(
+    connexa: connexa::handle::Connexa<IpfsEvent, DefaultKeystore>,
+    repo: Repo<DefaultStorage>,
+    cid: Cid,
+) {
+    let Ok(mut providers) = connexa.dht().get_providers(cid).await else {
+        return;
+    };
+
+    let local_peer_id = connexa.keypair().public().to_peer_id();
+    let mut deadline = futures_timer::Delay::new(Duration::from_secs(10));
+    let mut seen: HashSet<crate::PeerId> = HashSet::new();
+    let mut dials: FuturesUnordered<BoxFuture<'static, ()>> = FuturesUnordered::new();
+    let mut dialed = 0usize;
+    let mut stream_done = false;
+
+    loop {
+        if !repo.is_block_wanted(&cid) {
+            break;
+        }
+        if (stream_done || dialed >= 8) && dials.is_empty() {
+            break;
+        }
+
+        tokio::select! {
+            item = providers.next(), if !stream_done && dialed < 8 => {
+                match item {
+                    Some(Ok(set)) => {
+                        for peer in set {
+                            if dialed >= 8 {
+                                break;
+                            }
+                            if peer == local_peer_id || !seen.insert(peer) {
+                                continue;
+                            }
+                            dialed += 1;
+                            let connexa = connexa.clone();
+                            let repo = repo.clone();
+                            dials.push(Box::pin(async move {
+                                if !repo.is_block_wanted(&cid) {
+                                    return;
+                                }
+                                if connexa.swarm().is_connected(peer).await.unwrap_or(false) {
+                                    return;
+                                }
+                                let opts = crate::DialOpts::peer_id(peer).build();
+                                if connexa.swarm().dial(opts).await.is_ok() {
+                                    return;
+                                }
+                                // libp2p-kad drops temporary provider addresses as soon as the
+                                // get_providers query finishes; resolve via find_peer if dial failed.
+                                if !repo.is_block_wanted(&cid) {
+                                    return;
+                                }
+                                if let Ok(peers) = connexa.dht().find_peer(peer).await {
+                                    let addrs: Vec<Multiaddr> = peers
+                                        .into_iter()
+                                        .filter(|info| info.peer_id == peer)
+                                        .flat_map(|info| info.addrs)
+                                        .collect();
+                                    if !addrs.is_empty() && repo.is_block_wanted(&cid) {
+                                        let opts = crate::DialOpts::peer_id(peer)
+                                            .addresses(addrs)
+                                            .build();
+                                        let _ = connexa.swarm().dial(opts).await;
+                                    }
+                                }
+                            }));
+                        }
+                    }
+                    Some(Err(_)) => continue,
+                    None => stream_done = true,
+                }
+            }
+            Some(()) = dials.next(), if !dials.is_empty() => {}
+            _ = &mut deadline => break,
+        }
     }
 }
