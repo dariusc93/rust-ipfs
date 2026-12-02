@@ -58,6 +58,7 @@ use futures::{
     future::BoxFuture,
     stream::BoxStream,
 };
+use futures_timeout::TimeoutFutureExt;
 
 use p2p::{MultiaddrExt, PeerInfo};
 use repo::{DefaultStorage, RepoFetch, RepoInsertPin, RepoRemovePin};
@@ -231,6 +232,7 @@ pub struct Ipfs {
     span: Span,
     repo: Repo<DefaultStorage>,
     connexa: Connexa<IpfsEvent, DefaultKeystore>,
+    identify_config: Option<Arc<p2p::IdentifyConfiguration>>,
     record_key_validator:
         Arc<HashMap<String, Box<dyn Fn(&str) -> anyhow::Result<RecordKey> + Sync + Send>>>,
     _gc_guard: AbortableJoinHandle<()>,
@@ -253,6 +255,13 @@ impl std::fmt::Debug for Ipfs {
 
 type Channel<T> = OneshotSender<Result<T, Error>>;
 type ReceiverChannel<T> = oneshot::Receiver<Result<T, Error>>;
+#[derive(Debug)]
+pub(crate) enum PeerIdentityLookup {
+    Ready(identify::Info),
+    Pending(ReceiverChannel<identify::Info>),
+    NotConnected,
+}
+
 /// Events used internally to communicate with the swarm, which is executed in the the background
 /// task.
 #[derive(Debug)]
@@ -264,7 +273,7 @@ enum IpfsEvent {
     BitswapStats(Channel<BoxFuture<'static, crate::p2p::bitswap::BitswapStats>>),
     WantList(Option<PeerId>, Channel<BoxFuture<'static, Vec<Cid>>>),
 
-    FindPeerIdentity(PeerId, Channel<ReceiverChannel<identify::Info>>),
+    FindPeerIdentity(PeerId, Channel<PeerIdentityLookup>),
     AddPeer(AddPeerOpt, Channel<()>),
     Addresses(Channel<Vec<(PeerId, Vec<Multiaddr>)>>),
     RemovePeer(PeerId, Option<Multiaddr>, Channel<bool>),
@@ -654,18 +663,119 @@ impl Ipfs {
 
     /// Returns the peer identity information. If no peer id is supplied the local node identity is used.
     pub async fn identity(&self, peer_id: Option<PeerId>) -> Result<PeerInfo, Error> {
+        self.identity_with_timeout(peer_id, Duration::from_secs(30))
+            .await
+    }
+
+    pub(crate) async fn identity_with_timeout(
+        &self,
+        peer_id: Option<PeerId>,
+        timeout: Duration,
+    ) -> Result<PeerInfo, Error> {
         async move {
+            let local_peer_id = self.keypair().public().to_peer_id();
             match peer_id {
-                Some(peer_id) => {
-                    let (tx, rx) = oneshot_channel();
+                Some(peer_id) if peer_id != local_peer_id => {
+                    let deadline = web_time::Instant::now() + timeout;
 
-                    self.connexa
-                        .send_custom_event(IpfsEvent::FindPeerIdentity(peer_id, tx))
-                        .await?;
+                    let lookup = async {
+                        let (tx, rx) = oneshot_channel();
+                        self.connexa
+                            .send_custom_event(IpfsEvent::FindPeerIdentity(peer_id, tx))
+                            .await?;
+                        rx.await?
+                    };
 
-                    rx.await??.await?.map(PeerInfo::from)
+                    let state = match lookup.await? {
+                        PeerIdentityLookup::Ready(info) => return Ok(PeerInfo::from(info)),
+                        PeerIdentityLookup::Pending(rx) => PeerIdentityLookup::Pending(rx),
+                        PeerIdentityLookup::NotConnected => {
+                            let remaining = deadline
+                                .checked_duration_since(web_time::Instant::now())
+                                .ok_or_else(|| {
+                                    anyhow!("timed out waiting for peer identity of {peer_id}")
+                                })?;
+
+                            let dial_result = self
+                                .connect(DialOpts::peer_id(peer_id).build())
+                                .timeout(remaining)
+                                .await;
+
+                            let connected = match dial_result {
+                                Ok(Ok(_)) => true,
+                                Ok(Err(_)) => false,
+                                Err(_) => {
+                                    anyhow::bail!(
+                                        "timed out connecting to peer {peer_id} for identity"
+                                    );
+                                }
+                            };
+
+                            if !connected {
+                                let remaining = deadline
+                                    .checked_duration_since(web_time::Instant::now())
+                                    .ok_or_else(|| {
+                                        anyhow!("timed out waiting for peer identity of {peer_id}")
+                                    })?;
+
+                                let addrs = self
+                                    .find_peer(peer_id)
+                                    .timeout(remaining)
+                                    .await
+                                    .map_err(|_| {
+                                        anyhow!("timed out finding peer {peer_id} for identity")
+                                    })??;
+
+                                if addrs.is_empty() {
+                                    anyhow::bail!("no addresses found for peer {peer_id}");
+                                }
+
+                                let remaining = deadline
+                                    .checked_duration_since(web_time::Instant::now())
+                                    .ok_or_else(|| {
+                                        anyhow!("timed out waiting for peer identity of {peer_id}")
+                                    })?;
+
+                                self.connect(DialOpts::peer_id(peer_id).addresses(addrs).build())
+                                    .timeout(remaining)
+                                    .await
+                                    .map_err(|_| {
+                                        anyhow!(
+                                            "timed out connecting to peer {peer_id} for identity"
+                                        )
+                                    })??;
+                            }
+
+                            let (tx, rx) = oneshot_channel();
+                            self.connexa
+                                .send_custom_event(IpfsEvent::FindPeerIdentity(peer_id, tx))
+                                .await?;
+                            rx.await??
+                        }
+                    };
+
+                    match state {
+                        PeerIdentityLookup::Ready(info) => Ok(PeerInfo::from(info)),
+                        PeerIdentityLookup::Pending(rx) => {
+                            let remaining = deadline
+                                .checked_duration_since(web_time::Instant::now())
+                                .ok_or_else(|| {
+                                    anyhow!("timed out waiting for peer identity of {peer_id}")
+                                })?;
+                            let info = rx
+                                .timeout(remaining)
+                                .await
+                                .map_err(|_| {
+                                    anyhow!("timed out waiting for peer identity of {peer_id}")
+                                })???;
+                            Ok(PeerInfo::from(info))
+                        }
+                        PeerIdentityLookup::NotConnected => {
+                            anyhow::bail!("peer {peer_id} disconnected before identify completed")
+                        }
+                    }
                 }
-                None => {
+                _ => {
                     let mut addresses = HashSet::new();
 
                     let (local_result, external_result) =
@@ -701,11 +811,17 @@ impl Ipfs {
                         }
                     }
 
+                    let (protocol_version, agent_version) = self
+                        .identify_config
+                        .as_deref()
+                        .map(|cfg| (cfg.protocol_version.clone(), cfg.agent_version.clone()))
+                        .unwrap_or_default();
+
                     let info = PeerInfo {
                         peer_id,
                         public_key,
-                        protocol_version: String::new(), // TODO
-                        agent_version: String::new(),    // TODO
+                        protocol_version,
+                        agent_version,
                         listen_addrs: addresses,
                         protocols,
                         observed_addr: None,
@@ -1894,6 +2010,81 @@ mod tests {
         assert_eq!(ipfs.resolve_record_key(b58_key.as_bytes()).unwrap(), expected);
         assert_eq!(ipfs.resolve_record_key(&binary_key).unwrap(), expected);
         assert!(ipfs.resolve_record_key(b"/ipns/f").is_err());
+
+        ipfs.exit_daemon().await;
+    }
+
+    #[tokio::test]
+    async fn identity_local_and_self_peer_id_include_configured_versions() {
+        let node = Node::new("identity_local").await;
+        let expected_cfg = crate::p2p::IdentifyConfiguration::default();
+
+        let local = node.identity(None).await.unwrap();
+        assert_eq!(local.peer_id, node.id);
+        assert_eq!(local.protocol_version, expected_cfg.protocol_version);
+        assert_eq!(local.agent_version, expected_cfg.agent_version);
+
+        let by_id = node.identity(Some(node.id)).await.unwrap();
+        assert_eq!(by_id.peer_id, node.id);
+        assert_eq!(by_id.protocol_version, expected_cfg.protocol_version);
+        assert_eq!(by_id.agent_version, expected_cfg.agent_version);
+
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn identity_remote_connected_cached_and_via_addressbook() {
+        let node_a = Node::new("identity_a").await;
+        let node_b = Node::new("identity_b").await;
+
+        // Disconnected peer with address in addressbook: identity() connects and identifies.
+        node_a.add_node(&node_b).await.unwrap();
+        let remote = node_a
+            .identity_with_timeout(Some(node_b.id), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(remote.peer_id, node_b.id);
+        assert_eq!(remote.agent_version, "rust-ipfs");
+
+        // Second call hits peerbook cache while connected.
+        let cached = node_a
+            .identity_with_timeout(Some(node_b.id), Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_eq!(cached.peer_id, node_b.id);
+        assert_eq!(cached.protocol_version, remote.protocol_version);
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn identity_unknown_peer_fails_without_hanging() {
+        let node = Node::new("identity_unknown").await;
+        let unknown = Keypair::generate_ed25519().public().to_peer_id();
+
+        let result = node
+            .identity_with_timeout(Some(unknown), Duration::from_secs(2))
+            .await;
+        assert!(result.is_err());
+
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn identity_fails_fast_when_identify_disabled() {
+        let ipfs = crate::builder::DefaultIpfsBuilder::new()
+            .enable_memory_transport()
+            .start()
+            .await
+            .unwrap();
+        let other = Keypair::generate_ed25519().public().to_peer_id();
+
+        let err = ipfs
+            .identity_with_timeout(Some(other), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("identify protocol is disabled"));
 
         ipfs.exit_daemon().await;
     }

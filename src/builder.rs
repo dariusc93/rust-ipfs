@@ -45,6 +45,7 @@ pub struct IpfsBuilder<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync +
     gc_config: Option<GCConfig>,
     custom_behaviour: Option<Box<dyn FnOnce(&Keypair) -> std::io::Result<C>>>,
     gc_repo_duration: Option<Duration>,
+    identify_config: Option<IdentifyConfiguration>,
 }
 
 pub type DefaultIpfsBuilder = IpfsBuilder<dummy::Behaviour>;
@@ -105,6 +106,7 @@ impl<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync + 'static> IpfsBuil
             gc_config: None,
             gc_repo_duration: None,
             custom_behaviour: None,
+            identify_config: None,
         }
     }
 
@@ -271,6 +273,7 @@ impl<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync + 'static> IpfsBuil
 
     /// Enables identify
     pub fn with_identify(mut self, config: IdentifyConfiguration) -> Self {
+        self.identify_config = Some(config.clone());
         self.init = self
             .init
             .with_identify_with_config(config.protocol_version, move |cfg| {
@@ -597,6 +600,7 @@ impl<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync + 'static> IpfsBuil
             init,
             custom_behaviour,
             swarm_event,
+            identify_config,
             ..
         } = self;
 
@@ -792,22 +796,55 @@ impl<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync + 'static> IpfsBuil
                 if let Some(callback) = swarm_event.as_ref() {
                     callback(swarm, event);
                 }
-                if let SwarmEvent::Behaviour(connexa::behaviour::BehaviourEvent::Identify(event)) =
-                    event
-                {
-                    match event {
-                        Event::Received { info, .. } => {
-                            let peer_id = info.public_key.to_peer_id();
-                            if let Some(chs) = context.find_peer_identify.remove(&peer_id) {
-                                for ch in chs {
-                                    let _ = ch.send(Ok(info.clone()));
-                                }
+                match event {
+                    SwarmEvent::Behaviour(connexa::behaviour::BehaviourEvent::Identify(event)) => {
+                        match event {
+                            Event::Received { peer_id, info, .. } => {
+                                swarm
+                                    .behaviour_mut()
+                                    .custom
+                                    .as_mut()
+                                    .expect("behaviour enabled")
+                                    .peerbook
+                                    .inject_peer_info(info.clone());
+                                context.complete_peer_identify(peer_id, info.clone());
+                            }
+                            Event::Sent { .. } => {}
+                            Event::Pushed { .. } => {}
+                            Event::Error { peer_id, error, .. } => {
+                                context.fail_peer_identify(
+                                    peer_id,
+                                    format!("identify error for {peer_id}: {error}"),
+                                );
                             }
                         }
-                        Event::Sent { .. } => {}
-                        Event::Pushed { .. } => {}
-                        Event::Error { .. } => {}
                     }
+                    SwarmEvent::Behaviour(connexa::behaviour::BehaviourEvent::Ping(
+                        ping::Event {
+                            peer,
+                            result: Ok(rtt),
+                            ..
+                        },
+                    )) => {
+                        swarm
+                            .behaviour_mut()
+                            .custom
+                            .as_mut()
+                            .expect("behaviour enabled")
+                            .peerbook
+                            .set_peer_rtt(*peer, *rtt);
+                    }
+                    SwarmEvent::ConnectionClosed {
+                        peer_id,
+                        num_established: 0,
+                        ..
+                    } => {
+                        context.fail_peer_identify(
+                            peer_id,
+                            format!("connection to {peer_id} closed before identify completed"),
+                        );
+                    }
+                    _ => {}
                 }
             })
             .set_pollable_callback(|cx, swarm, _, context| {
@@ -820,6 +857,7 @@ impl<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync + 'static> IpfsBuil
                     context.handle_repo_event(custom, event);
                 }
                 context.flush_retrieval_queues(cx);
+                context.prune_canceled_identify_waiters();
                 Poll::Pending
             })
             .set_preload(|_, swarm, _, _| {
@@ -916,6 +954,7 @@ impl<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync + 'static> IpfsBuil
             span: facade_span,
             repo,
             connexa,
+            identify_config: identify_config.map(Arc::new),
             record_key_validator: Arc::new(record_key_validator),
             _gc_guard: gc_handle,
             _discovery_guard: discovery_guard,

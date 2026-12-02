@@ -12,7 +12,7 @@ use pollable_map::optional::Optional;
 use crate::{p2p, p2p::MultiaddrExt};
 
 use crate::repo::{Repo, RepoEvent};
-use crate::{IpfsEvent, config::BOOTSTRAP_NODES};
+use crate::{IpfsEvent, PeerIdentityLookup, config::BOOTSTRAP_NODES};
 
 use ipld_core::cid::Cid;
 use std::collections::{HashMap, HashSet};
@@ -97,6 +97,32 @@ impl IpfsContext {
         self.pending_discovery.shift_remove(cid);
         self.pending_gateway.shift_remove(cid);
         self.pending_router.shift_remove(cid);
+    }
+
+    pub(crate) fn complete_peer_identify(&mut self, peer_id: &PeerId, info: Info) {
+        if let Some(chs) = self.find_peer_identify.remove(peer_id) {
+            for ch in chs {
+                let _ = ch.send(Ok(info.clone()));
+            }
+        }
+    }
+
+    pub(crate) fn fail_peer_identify(&mut self, peer_id: &PeerId, reason: impl std::fmt::Display) {
+        if let Some(chs) = self.find_peer_identify.remove(peer_id) {
+            for ch in chs {
+                let _ = ch.send(Err(anyhow!("{reason}")));
+            }
+        }
+    }
+
+    pub(crate) fn prune_canceled_identify_waiters(&mut self) {
+        if self.find_peer_identify.is_empty() {
+            return;
+        }
+        self.find_peer_identify.retain(|_, chs| {
+            chs.retain(|ch| !ch.is_canceled());
+            !chs.is_empty()
+        });
     }
 
     pub(crate) fn flush_retrieval_queues(&mut self, cx: &mut TaskContext<'_>) {
@@ -239,26 +265,26 @@ impl IpfsContext {
                 let _ = ret.send(Ok(futures::future::ready(stats).boxed()));
             }
             IpfsEvent::FindPeerIdentity(peer_id, ret) => {
-                let locally_known = self.custom_behaviour(swarm).peerbook.get_peer_info(peer_id);
+                self.prune_canceled_identify_waiters();
 
-                let (tx, rx) = oneshot::channel();
-
-                match locally_known {
-                    Some(info) => {
-                        let _ = tx.send(Ok(info.clone()));
-                    }
-                    None => {
-                        let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() else {
-                            let _ = ret.send(Err(anyhow!("kad protocol is disabled")));
-                            return;
-                        };
-
-                        kad.get_closest_peers(peer_id);
-                        self.find_peer_identify.entry(peer_id).or_default().push(tx);
-                    }
+                if let Some(info) = self.custom_behaviour(swarm).peerbook.get_peer_info(peer_id) {
+                    let _ = ret.send(Ok(PeerIdentityLookup::Ready(info.clone())));
+                    return;
                 }
 
-                let _ = ret.send(Ok(rx));
+                if !swarm.behaviour().identify.is_enabled() {
+                    let _ = ret.send(Err(anyhow!("identify protocol is disabled")));
+                    return;
+                }
+
+                if !swarm.is_connected(&peer_id) {
+                    let _ = ret.send(Ok(PeerIdentityLookup::NotConnected));
+                    return;
+                }
+
+                let (tx, rx) = oneshot::channel();
+                self.find_peer_identify.entry(peer_id).or_default().push(tx);
+                let _ = ret.send(Ok(PeerIdentityLookup::Pending(rx)));
             }
             IpfsEvent::GetBootstrappers(ret) => {
                 let list = Vec::from_iter(self.bootstraps.iter().cloned());
@@ -473,5 +499,41 @@ mod tests {
             .collect::<IndexSet<_>>();
         assert_eq!(received, expected);
         assert!(context.pending_discovery.is_empty());
+    }
+
+    #[test]
+    fn identify_waiters_prune_canceled_and_fail_cleanly() {
+        let repo = Repo::new_memory();
+        let mut context = IpfsContext::new(&repo);
+
+        let peer_a = crate::Keypair::generate_ed25519().public().to_peer_id();
+        let peer_b = crate::Keypair::generate_ed25519().public().to_peer_id();
+
+        let (tx_a_drop, rx_a_drop) = oneshot::channel();
+        let (tx_a_keep, mut rx_a_keep) = oneshot::channel();
+        let (tx_b_drop, rx_b_drop) = oneshot::channel();
+
+        context
+            .find_peer_identify
+            .entry(peer_a)
+            .or_default()
+            .extend([tx_a_drop, tx_a_keep]);
+        context
+            .find_peer_identify
+            .entry(peer_b)
+            .or_default()
+            .push(tx_b_drop);
+
+        drop(rx_a_drop);
+        drop(rx_b_drop);
+
+        context.prune_canceled_identify_waiters();
+
+        assert!(!context.find_peer_identify.contains_key(&peer_b));
+        assert_eq!(context.find_peer_identify.get(&peer_a).map(Vec::len), Some(1));
+
+        context.fail_peer_identify(&peer_a, "connection closed");
+        assert!(context.find_peer_identify.is_empty());
+        assert!(rx_a_keep.try_recv().unwrap().unwrap().is_err());
     }
 }
