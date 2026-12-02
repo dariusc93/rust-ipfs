@@ -15,6 +15,7 @@
 - chore: change ipns dht conversion to make it sound and align key resolution.
 - chore: cleanup waiter in identity and peerbook
 - chore: optimize bitswap and increase default message size to 4MB
+- chore: update connexa to 0.7
 
 # 0.16.0
 

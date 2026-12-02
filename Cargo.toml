@@ -48,7 +48,7 @@ base64 = { version = "0.23.1" }
 bytes = "1.11.1"
 chrono = { version = "0.4.42" }
 clap = { version = "4.5.48", features = ["derive"] }
-connexa = { version = "0.6.0", features = ["identify", "dcutr", "gossipsub", "autonat", "relay", "kad", "keypair_base64_encoding", "ping", "request-response", "request-response-misc", "rendezvous", "mdns", "fs", "indexeddb"], default-features = false }
+connexa = { version = "0.7.0", features = ["identify", "dcutr", "gossipsub", "autonat", "relay", "kad", "keypair_base64_encoding", "ping", "request-response", "request-response-misc", "rendezvous", "mdns", "fs", "indexeddb"], default-features = false }
 either = { version = "1.15.0" }
 fs2 = "0.4.3"
 futures = { version = "0.3.31" }
