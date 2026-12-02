@@ -11,6 +11,10 @@
 - fix: notify missing block to subscription between storage checks.
 - fix: correct ipns lookup key mismatch
 - feat: apply ipns renewal on expired records that the node provided.
+- fix: use wasm-time for `Instant` to prevent panics.
+- chore: change ipns dht conversion to make it sound and align key resolution.
+- chore: cleanup waiter in identity and peerbook
+- chore: optimize bitswap and increase default message size to 4MB
 
 # 0.16.0
 

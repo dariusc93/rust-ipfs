@@ -4237,6 +4237,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pollable-map"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca6b7a5bf53cc9626795b3f9580b9b5b9d8589a532a085234a268dcf5fe03979"
+dependencies = [
+ "futures",
+ "pin-project",
+]
+
+[[package]]
 name = "polling"
 version = "3.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4541,7 +4551,7 @@ dependencies = [
  "anyhow",
  "clap",
  "futures",
- "pollable-map 0.1.7",
+ "pollable-map 0.3.0",
  "rust-ipfs",
  "rustyline-async",
  "tokio",
@@ -5064,7 +5074,7 @@ dependencies = [
  "multihash-derive",
  "other-error",
  "parking_lot",
- "pollable-map 0.1.7",
+ "pollable-map 0.3.0",
  "prost",
  "prost-codec",
  "rand 0.10.4",
@@ -5860,7 +5870,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

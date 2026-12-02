@@ -69,6 +69,7 @@ pub struct BitswapStats {
 pub struct Config {
     pub global_serve_limit: usize,
     pub max_wantlist_entries_per_peer: usize,
+    pub max_message_size: usize,
 }
 
 impl Default for Config {
@@ -76,6 +77,7 @@ impl Default for Config {
         Self {
             global_serve_limit: 1024,
             max_wantlist_entries_per_peer: session::DEFAULT_MAX_WANTLIST_ENTRIES_PER_PEER,
+            max_message_size: handler::DEFAULT_MAX_BUF_SIZE,
         }
     }
 }
@@ -83,6 +85,8 @@ impl Default for Config {
 pub struct Behaviour {
     events: VecDeque<ToSwarm<Event, THandlerInEvent<Self>>>,
     connections: HashMap<PeerId, HashSet<ConnectionId>>,
+    ready_connections: HashMap<PeerId, HashSet<ConnectionId>>,
+    failed_connections: HashMap<PeerId, HashSet<ConnectionId>>,
     unsupported: HashSet<PeerId>,
     store: Repo<DefaultStorage>,
     wantlist: Wantlist,
@@ -90,6 +94,7 @@ pub struct Behaviour {
     sessions: StreamMap<PeerId, PeerSession>,
     budget: ServeBudget,
     max_wantlist_entries_per_peer: usize,
+    max_message_size: usize,
     candidates: HashMap<Cid, VecDeque<PeerId>>,
     block_inflight: HashMap<Cid, (PeerId, Instant)>,
     block_timer: Delay,
@@ -102,6 +107,8 @@ impl Behaviour {
         Self {
             events: VecDeque::new(),
             connections: HashMap::new(),
+            ready_connections: HashMap::new(),
+            failed_connections: HashMap::new(),
             unsupported: HashSet::new(),
             store: store.clone(),
             driver: WantlistDriver::new(wantlist.clone()),
@@ -109,10 +116,64 @@ impl Behaviour {
             sessions: StreamMap::new(),
             budget: ServeBudget::new(config.global_serve_limit),
             max_wantlist_entries_per_peer: config.max_wantlist_entries_per_peer,
+            max_message_size: config.max_message_size.max(1),
             candidates: HashMap::new(),
             block_inflight: HashMap::new(),
             block_timer: Delay::new(BLOCK_TIMER_TICK),
             waker: None,
+        }
+    }
+
+    fn has_ready_connection(&self, peer: &PeerId) -> bool {
+        self.ready_connections
+            .get(peer)
+            .is_some_and(|conns| !conns.is_empty())
+    }
+
+    fn has_usable_connection(&self, peer: &PeerId) -> bool {
+        if self.unsupported.contains(peer) {
+            return false;
+        }
+        let Some(conns) = self.connections.get(peer) else {
+            return false;
+        };
+        let failed = self.failed_connections.get(peer);
+        conns
+            .iter()
+            .any(|id| failed.is_none_or(|f| !f.contains(id)))
+    }
+
+    fn select_handler(&self, peer: &PeerId) -> Option<NotifyHandler> {
+        if let Some(conn_id) = self
+            .ready_connections
+            .get(peer)
+            .and_then(|conns| conns.iter().next().copied())
+        {
+            return Some(NotifyHandler::One(conn_id));
+        }
+        let failed = self.failed_connections.get(peer);
+        self.connections
+            .get(peer)
+            .and_then(|conns| {
+                conns
+                    .iter()
+                    .find(|id| failed.is_none_or(|f| !f.contains(id)))
+                    .copied()
+            })
+            .map(NotifyHandler::One)
+    }
+
+    fn remove_conn_from(
+        map: &mut HashMap<PeerId, HashSet<ConnectionId>>,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+    ) {
+        if let Entry::Occupied(mut entry) = map.entry(peer_id) {
+            let set = entry.get_mut();
+            set.remove(&connection_id);
+            if set.is_empty() {
+                entry.remove();
+            }
         }
     }
 
@@ -133,13 +194,13 @@ impl Behaviour {
             have_target = self
                 .connections
                 .keys()
-                .any(|peer| !self.unsupported.contains(peer));
+                .any(|peer| self.has_usable_connection(peer));
         } else {
             for peer in providers {
                 if self.unsupported.contains(peer) {
                     continue;
                 }
-                if self.connections.contains_key(peer) {
+                if self.has_usable_connection(peer) {
                     have_target = true;
                 } else {
                     self.events.push_back(ToSwarm::Dial {
@@ -250,6 +311,9 @@ impl Behaviour {
 
     fn choose_block_source(&mut self, cid: Cid) {
         while let Some(peer) = self.candidates.get_mut(&cid).and_then(|q| q.pop_front()) {
+            let Some(handler) = self.select_handler(&peer) else {
+                continue;
+            };
             let Some(session) = self.sessions.get_mut(&peer) else {
                 continue;
             };
@@ -259,7 +323,7 @@ impl Behaviour {
             self.block_inflight.insert(cid, (peer, Instant::now()));
             self.events.push_back(ToSwarm::NotifyHandler {
                 peer_id: peer,
-                handler: NotifyHandler::Any,
+                handler,
                 event: handler::FromBehaviour::Send(message),
             });
             self.wake();
@@ -348,17 +412,19 @@ impl Behaviour {
             ..
         }: ConnectionClosed,
     ) {
-        if let Entry::Occupied(mut entry) = self.connections.entry(peer_id) {
-            let list = entry.get_mut();
-            list.remove(&connection_id);
-            if list.is_empty() {
-                entry.remove();
-            }
-        }
+        Self::remove_conn_from(&mut self.connections, peer_id, connection_id);
+        Self::remove_conn_from(&mut self.ready_connections, peer_id, connection_id);
+        Self::remove_conn_from(&mut self.failed_connections, peer_id, connection_id);
 
         if remaining_established == 0 {
+            self.connections.remove(&peer_id);
+            self.ready_connections.remove(&peer_id);
+            self.failed_connections.remove(&peer_id);
             self.sessions.remove(&peer_id);
             self.unsupported.remove(&peer_id);
+            self.on_peer_gone(peer_id);
+        } else if self.sessions.contains_key(&peer_id) && !self.has_usable_connection(&peer_id) {
+            self.sessions.remove(&peer_id);
             self.on_peer_gone(peer_id);
         }
     }
@@ -394,7 +460,7 @@ impl NetworkBehaviour for Behaviour {
         _: &Multiaddr,
         _: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        Ok(handler::Handler::default())
+        Ok(handler::Handler::new(self.max_message_size))
     }
 
     fn handle_established_outbound_connection(
@@ -405,18 +471,33 @@ impl NetworkBehaviour for Behaviour {
         _: Endpoint,
         _: PortUse,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        Ok(handler::Handler::default())
+        Ok(handler::Handler::new(self.max_message_size))
     }
 
     fn on_connection_handler_event(
         &mut self,
         peer_id: PeerId,
-        _connection_id: ConnectionId,
+        connection_id: ConnectionId,
         event: THandlerOutEvent<Self>,
     ) {
         match event {
-            handler::ToBehaviour::Ready => self.ensure_session(peer_id),
+            handler::ToBehaviour::Ready => {
+                if self
+                    .connections
+                    .get(&peer_id)
+                    .is_some_and(|conns| conns.contains(&connection_id))
+                {
+                    Self::remove_conn_from(&mut self.failed_connections, peer_id, connection_id);
+                    self.unsupported.remove(&peer_id);
+                    self.ready_connections
+                        .entry(peer_id)
+                        .or_default()
+                        .insert(connection_id);
+                    self.ensure_session(peer_id);
+                }
+            }
             handler::ToBehaviour::Message(message) => {
+                self.unsupported.remove(&peer_id);
                 self.ensure_session(peer_id);
                 if let Some(session) = self.sessions.get_mut(&peer_id) {
                     session.on_message(message);
@@ -424,13 +505,27 @@ impl NetworkBehaviour for Behaviour {
                 self.wake();
             }
             handler::ToBehaviour::Unsupported => {
-                self.unsupported.insert(peer_id);
-                self.sessions.remove(&peer_id);
-                self.on_peer_gone(peer_id);
+                Self::remove_conn_from(&mut self.ready_connections, peer_id, connection_id);
+                self.failed_connections
+                    .entry(peer_id)
+                    .or_default()
+                    .insert(connection_id);
+                if !self.has_usable_connection(&peer_id) {
+                    self.unsupported.insert(peer_id);
+                    self.sessions.remove(&peer_id);
+                    self.on_peer_gone(peer_id);
+                }
             }
             handler::ToBehaviour::Failed => {
-                self.sessions.remove(&peer_id);
-                self.on_peer_gone(peer_id);
+                Self::remove_conn_from(&mut self.ready_connections, peer_id, connection_id);
+                self.failed_connections
+                    .entry(peer_id)
+                    .or_default()
+                    .insert(connection_id);
+                if !self.has_ready_connection(&peer_id) {
+                    self.sessions.remove(&peer_id);
+                    self.on_peer_gone(peer_id);
+                }
             }
         }
     }
@@ -477,11 +572,13 @@ impl NetworkBehaviour for Behaviour {
         while let Poll::Ready(Some((peer_id, event))) = self.sessions.poll_next_unpin(ctx) {
             match event {
                 PeerSessionEvent::Send(message) => {
-                    return Poll::Ready(ToSwarm::NotifyHandler {
-                        peer_id,
-                        handler: NotifyHandler::Any,
-                        event: handler::FromBehaviour::Send(message),
-                    });
+                    if let Some(handler) = self.select_handler(&peer_id) {
+                        return Poll::Ready(ToSwarm::NotifyHandler {
+                            peer_id,
+                            handler,
+                            event: handler::FromBehaviour::Send(message),
+                        });
+                    }
                 }
                 PeerSessionEvent::Have(cid) => self.on_have(peer_id, cid),
                 PeerSessionEvent::DontHave(cid) => self.on_dont_have(peer_id, cid),
@@ -1057,6 +1154,164 @@ mod test {
 
         assert_eq!(swarm_b.behaviour().bitswap.stats().blocks_sent, 1);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exchange_two_mib_block_succeeds_with_default_4mib_message_limit() -> anyhow::Result<()>
+    {
+        let (peer_a, addr_a, mut swarm_a, repo_a) = build_swarm().await;
+        let (_, _, mut swarm_b, repo_b) = build_swarm().await;
+
+        // A 2 MiB raw block plus its CID prefix & protobuf framing exceeds the old 2 MiB limit
+        // and fits within the Bitswap 1.2.0 4 MiB default message limit.
+        let data = vec![0xABu8; 2 * 1024 * 1024];
+        let cid = Cid::new_v1(BlockCodec::Raw.into(), Code::Sha2_256.digest(&data));
+        let block = Block::new(cid, data)?;
+        repo_a.put_block(&block).await?;
+
+        swarm_b.dial(DialOpts::peer_id(peer_a).addresses(vec![addr_a]).build())?;
+        wait_on_connection(&mut swarm_b, &mut swarm_a, peer_a).await;
+
+        swarm_b.behaviour_mut().bitswap.get(&cid, &[], None);
+
+        loop {
+            tokio::select! {
+                _ = swarm_a.next() => {}
+                _ = swarm_b.next() => {}
+                Ok(true) = repo_b.contains(&cid) => break,
+            }
+        }
+
+        let fetched = repo_b
+            .get_block_now(&cid)
+            .await?
+            .expect("2 MiB block fetched");
+        assert_eq!(fetched.data().len(), 2 * 1024 * 1024);
+
+        Ok(())
+    }
+
+    #[test]
+    fn multi_connection_failure_keeps_session_on_healthy_connection() {
+        use super::{
+            ConnectionEstablished, ConnectionId, Endpoint, FromSwarm, NotifyHandler, PortUse,
+            handler,
+        };
+
+        let repo = Repo::new_memory();
+        let mut behaviour = super::Behaviour::new(&repo, super::Config::default());
+        let peer = PeerId::random();
+        let conn1 = ConnectionId::new_unchecked(1);
+        let conn2 = ConnectionId::new_unchecked(2);
+        let addr: Multiaddr = "/memory/1".parse().unwrap();
+
+        for conn_id in [conn1, conn2] {
+            behaviour.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+                peer_id: peer,
+                connection_id: conn_id,
+                endpoint: &connexa::prelude::transport::ConnectedPoint::Dialer {
+                    address: addr.clone(),
+                    role_override: Endpoint::Dialer,
+                    port_use: PortUse::Reuse,
+                },
+                failed_addresses: &[],
+                other_established: 0,
+            }));
+            behaviour.on_connection_handler_event(peer, conn_id, handler::ToBehaviour::Ready);
+        }
+
+        assert!(behaviour.sessions.contains_key(&peer));
+        assert_eq!(behaviour.ready_connections[&peer].len(), 2);
+
+        // Failing conn1 must keep the session alive and route messages to conn2.
+        behaviour.on_connection_handler_event(peer, conn1, handler::ToBehaviour::Failed);
+        assert!(behaviour.sessions.contains_key(&peer));
+        assert!(matches!(
+            behaviour.select_handler(&peer),
+            Some(NotifyHandler::One(id)) if id == conn2
+        ));
+
+        // Failing conn2 leaves no ready connections, tearing down the session.
+        behaviour.on_connection_handler_event(peer, conn2, handler::ToBehaviour::Failed);
+        assert!(!behaviour.sessions.contains_key(&peer));
+        assert!(behaviour.select_handler(&peer).is_none());
+    }
+
+    #[cfg(feature = "stream")]
+    #[tokio::test]
+    async fn concurrent_inbound_substreams_do_not_overwrite() -> anyhow::Result<()> {
+        use super::handler;
+        use super::message::{BitswapMessage, BitswapRequest};
+        use crate::builder::DefaultIpfsBuilder;
+        use asynchronous_codec::Framed;
+        use futures::SinkExt;
+
+        let bs_node = DefaultIpfsBuilder::new()
+            .with_bitswap()
+            .enable_memory_transport()
+            .start()
+            .await?;
+        let bs_peer = bs_node.keypair().public().to_peer_id();
+        bs_node
+            .add_listening_address("/memory/0".parse().unwrap())
+            .await?;
+        let bs_addr = bs_node.listening_addresses().await?.pop().unwrap();
+
+        let raw_node = DefaultIpfsBuilder::new()
+            .with_streams()
+            .enable_memory_transport()
+            .start()
+            .await?;
+        let raw_peer = raw_node.keypair().public().to_peer_id();
+
+        raw_node
+            .connect(DialOpts::peer_id(bs_peer).addresses(vec![bs_addr]).build())
+            .await?;
+
+        let cid1 = Cid::new_v1(BlockCodec::Raw.into(), Code::Sha2_256.digest(b"stream-1"));
+        let cid2 = Cid::new_v1(BlockCodec::Raw.into(), Code::Sha2_256.digest(b"stream-2"));
+
+        // Open two concurrent Bitswap substreams before sending on the first one.
+        let s1 = raw_node.open_stream(bs_peer, "/ipfs/bitswap/1.2.0").await?;
+        let s2 = raw_node.open_stream(bs_peer, "/ipfs/bitswap/1.2.0").await?;
+
+        let mut f1 = Framed::new(
+            s1,
+            prost_codec::Codec::<super::bitswap_pb::Message>::new(handler::DEFAULT_MAX_BUF_SIZE),
+        );
+        let mut f2 = Framed::new(
+            s2,
+            prost_codec::Codec::<super::bitswap_pb::Message>::new(handler::DEFAULT_MAX_BUF_SIZE),
+        );
+
+        let m1 = BitswapMessage::new(false)
+            .add_request(BitswapRequest::have(cid1))
+            .into_proto()?;
+        let m2 = BitswapMessage::new(false)
+            .add_request(BitswapRequest::have(cid2))
+            .into_proto()?;
+
+        f1.send(m1).await?;
+        f2.send(m2).await?;
+        f1.close().await?;
+        f2.close().await?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let wants = bs_node.bitswap_wantlist(Some(raw_peer)).await?;
+            if wants.contains(&cid1) && wants.contains(&cid2) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for both concurrent inbound substreams; got wants={wants:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        raw_node.exit_daemon().await;
+        bs_node.exit_daemon().await;
         Ok(())
     }
 

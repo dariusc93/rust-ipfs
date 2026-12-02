@@ -66,7 +66,7 @@ multihash = "0.19.3"
 multihash-codetable = { version = "0.2.1" }
 multihash-derive = "0.9.1"
 parking_lot = "0.12.4"
-pollable-map = "0.1.7"
+pollable-map = "0.3.0"
 prost = "0.14"
 prost-codec = "0.4.0"
 other-error = "0.1.1"
