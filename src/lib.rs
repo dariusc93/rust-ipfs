@@ -567,20 +567,35 @@ impl Ipfs {
         path: impl Borrow<IpfsPath>,
         recursive: bool,
     ) -> Result<IpfsPath, Error> {
+        const MAX_RECURSION_DEPTH: usize = 32;
+
         async move {
             let ipns = self.ipns();
-            let mut resolved = ipns.resolve(path).await;
-
-            if recursive {
-                let mut seen = HashSet::with_capacity(1);
-                while let Ok(ref res) = resolved {
-                    if !seen.insert(res.clone()) {
-                        break;
-                    }
-                    resolved = ipns.resolve(res).await;
-                }
+            let initial = path.borrow();
+            if !recursive {
+                return Ok(ipns.resolve(initial).await?);
             }
-            Ok(resolved?)
+
+            let mut seen = HashSet::from([initial.clone()]);
+            let mut current = ipns.resolve(initial).await?;
+
+            for _ in 0..MAX_RECURSION_DEPTH {
+                if matches!(current.root(), crate::path::PathRoot::Ipld(_)) {
+                    return Ok(current);
+                }
+                if !seen.insert(current.clone()) {
+                    anyhow::bail!("IPNS resolution cycle detected at {current}");
+                }
+                current = ipns.resolve(&current).await?;
+            }
+
+            if matches!(current.root(), crate::path::PathRoot::Ipld(_)) {
+                return Ok(current);
+            }
+
+            anyhow::bail!(
+                "IPNS recursive resolution exceeded maximum depth ({MAX_RECURSION_DEPTH})"
+            )
         }
         .instrument(self.span.clone())
         .await

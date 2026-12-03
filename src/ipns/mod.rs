@@ -69,11 +69,8 @@ impl Ipns {
             PathRoot::Ipns(peer) => {
                 use std::str::FromStr;
 
-                use futures::StreamExt;
                 use ipld_core::cid::Cid;
                 use multihash::Multihash;
-
-                let mut path_iter = path.iter();
 
                 let hash = Multihash::from_bytes(&peer.to_bytes()).map_err(anyhow::Error::from)?;
 
@@ -89,22 +86,18 @@ impl Ipns {
                 let datastore = repo.data_store();
 
                 if let Ok(Some(data)) = datastore.get(mb.as_bytes()).await
-                    && let Ok(path) = rust_ipns::Record::decode(data)
+                    && let Ok(resolved) = rust_ipns::Record::decode(data)
                         .map_err(std::io::Error::from)
                         .and_then(|record| {
                             //Although stored locally, we should verify the record anyway
                             record.verify(*peer)?;
                             let data = record.data()?;
-                            let path = String::from_utf8_lossy(data.value());
-                            IpfsPath::from_str(&path)
+                            let value = String::from_utf8_lossy(data.value());
+                            IpfsPath::from_str(&value)
                                 .and_then(|mut internal_path| {
-                                    internal_path.path.push_split(path_iter.by_ref()).map_err(
-                                        |_| {
-                                            crate::path::IpfsPathError::InvalidPath(
-                                                path.to_string(),
-                                            )
-                                        },
-                                    )?;
+                                    internal_path.path.push_split(path.iter()).map_err(|_| {
+                                        crate::path::IpfsPathError::InvalidPath(value.to_string())
+                                    })?;
                                     Ok(internal_path)
                                 })
                                 .map_err(|e| {
@@ -112,40 +105,30 @@ impl Ipns {
                                 })
                         })
                 {
-                    return Ok(path);
+                    return Ok(resolved);
                 }
 
                 let key = ipns_dht_key(peer);
-                let stream = self.ipfs.dht_get_record(key.clone()).await?;
-
-                let records = stream
-                    .filter(|record| futures::future::ready(record.key == key))
-                    .filter_map(|record| async move {
-                        let record = rust_ipns::Record::decode(&record.value).ok()?;
-                        record.verify(*peer).ok()?;
-                        Some(record)
-                    })
-                    .collect::<Vec<_>>()
+                let stream = self
+                    .ipfs
+                    .dht_get_record(key.clone())
                     .timeout(timeout)
                     .await
-                    .unwrap_or_default();
+                    .map_err(|_| anyhow::anyhow!("IPNS resolution timed out"))??;
 
-                let record = records
-                    .iter()
-                    .max_by(|a, b| a.compare(b).unwrap_or(std::cmp::Ordering::Equal))
-                    .ok_or_else(|| anyhow::anyhow!("No records found"))?;
+                let record = collect_best_record(stream, &key, *peer, timeout).await?;
 
                 let data = record.data()?;
 
-                let path = String::from_utf8_lossy(data.value()).to_string();
+                let value = String::from_utf8_lossy(data.value()).to_string();
 
-                IpfsPath::from_str(&path)
+                IpfsPath::from_str(&value)
                     .map_err(IpnsError::from)
                     .and_then(|mut internal_path| {
                         internal_path
                             .path
-                            .push_split(path_iter)
-                            .map_err(|_| crate::path::IpfsPathError::InvalidPath(path))?;
+                            .push_split(path.iter())
+                            .map_err(|_| crate::path::IpfsPathError::InvalidPath(value))?;
                         Ok(internal_path)
                     })
             }
@@ -153,7 +136,9 @@ impl Ipns {
             PathRoot::Dns(domain) => {
                 let path_iter = path.iter();
                 dnslink::resolve(self.resolver, domain, path_iter)
+                    .timeout(timeout)
                     .await
+                    .map_err(|_| anyhow::anyhow!("DNSLink resolution timed out"))?
                     .map_err(IpnsError::from)
             }
         }
@@ -233,7 +218,7 @@ impl Ipns {
             validity,
             seq,
             // IPNS TTL is a caching hint of 60 seconds.
-            timeout.unwrap_or(std::time::Duration::from_secs(60)),
+            std::time::Duration::from_secs(60),
         )?;
 
         let bytes = record.encode()?;
@@ -242,9 +227,16 @@ impl Ipns {
 
         match option {
             IpnsOption::DHT => {
-                self.ipfs
-                    .dht_put_record(ipns_dht_key(&peer_id), bytes, Quorum::One)
-                    .await?;
+                let put = self
+                    .ipfs
+                    .dht_put_record(ipns_dht_key(&peer_id), bytes, Quorum::One);
+                match timeout {
+                    Some(duration) => put
+                        .timeout(duration)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("IPNS publish timed out"))??,
+                    None => put.await?,
+                }
             }
             IpnsOption::Local => {}
         };
@@ -264,4 +256,199 @@ pub enum IpnsError {
     Ipns(#[from] rust_ipns::Error),
     #[error(transparent)]
     Any(#[from] anyhow::Error),
+}
+
+async fn collect_best_record<S>(
+    mut stream: S,
+    key: &RecordKey,
+    peer: PeerId,
+    timeout: Duration,
+) -> Result<rust_ipns::Record, IpnsError>
+where
+    S: futures::Stream<Item = crate::Record> + Unpin,
+{
+    use futures::StreamExt;
+
+    let mut best: Option<rust_ipns::Record> = None;
+    let mut deadline = futures_timer::Delay::new(timeout);
+    let mut timed_out = false;
+
+    loop {
+        tokio::select! {
+            item = stream.next() => {
+                let Some(record) = item else { break };
+                if &record.key != key {
+                    continue;
+                }
+                let Ok(decoded) = rust_ipns::Record::decode(&record.value) else {
+                    continue;
+                };
+                if decoded.verify(peer).is_err() {
+                    continue;
+                }
+                let replace = match &best {
+                    None => true,
+                    Some(current) => matches!(
+                        decoded.compare(current),
+                        Ok(std::cmp::Ordering::Greater)
+                    ),
+                };
+                if replace {
+                    best = Some(decoded);
+                }
+            }
+            _ = &mut deadline => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+
+    best.ok_or_else(|| {
+        if timed_out {
+            anyhow::anyhow!("IPNS resolution timed out").into()
+        } else {
+            anyhow::anyhow!("No records found").into()
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::DefaultIpfsBuilder;
+    use crate::{Keypair, Record};
+    use futures::{StreamExt, stream};
+    use std::str::FromStr;
+
+    fn make_dht_record(keypair: &Keypair, value: &str, seq: u64) -> Record {
+        let peer_id = keypair.public().to_peer_id();
+        let validity = chrono::Utc::now() + chrono::Duration::hours(24);
+        let rec =
+            rust_ipns::Record::new(keypair, value.as_bytes(), validity, seq, Duration::from_secs(60))
+                .unwrap();
+        Record {
+            key: ipns_dht_key(&peer_id),
+            value: rec.encode().unwrap(),
+            publisher: Some(peer_id),
+            expires: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn collect_best_record_keeps_received_records_on_timeout() {
+        let keypair = Keypair::generate_ed25519();
+        let peer = keypair.public().to_peer_id();
+        let key = ipns_dht_key(&peer);
+
+        let rec1 = make_dht_record(&keypair, "/ipfs/QmFirst", 1);
+        let rec2 = make_dht_record(&keypair, "/ipfs/QmSecond", 2);
+        let bad = Record {
+            key: key.clone(),
+            value: b"not-a-valid-record".to_vec(),
+            publisher: None,
+            expires: None,
+        };
+
+        // Stream yields records and then stalls forever (never terminates).
+        let stalled_stream = stream::iter([rec1, bad, rec2]).chain(stream::pending());
+
+        let best = collect_best_record(stalled_stream, &key, peer, Duration::from_millis(50))
+            .await
+            .expect("already-received valid record must be kept on timeout");
+        assert_eq!(best.sequence(), 2);
+        assert_eq!(best.value(), b"/ipfs/QmSecond");
+    }
+
+    #[tokio::test]
+    async fn collect_best_record_distinguishes_timeout_and_empty_stream() {
+        let peer = Keypair::generate_ed25519().public().to_peer_id();
+        let key = ipns_dht_key(&peer);
+
+        let err_empty = collect_best_record(stream::empty(), &key, peer, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(err_empty.to_string().contains("No records found"));
+
+        let err_timeout =
+            collect_best_record(stream::pending(), &key, peer, Duration::from_millis(30))
+                .await
+                .unwrap_err();
+        assert!(err_timeout.to_string().contains("timed out"));
+    }
+
+    async fn put_local_record(ipfs: &Ipfs, keypair: &Keypair, target: &IpfsPath, seq: u64) -> IpfsPath {
+        use ipld_core::cid::Cid;
+        use multihash::Multihash;
+
+        let peer_id = keypair.public().to_peer_id();
+        let hash = Multihash::from_bytes(&peer_id.to_bytes()).unwrap();
+        let cid = Cid::new_v1(0x72, hash);
+        let mb = format!(
+            "/ipns/{}",
+            cid.to_string_of_base(multibase::Base::Base36Lower).unwrap()
+        );
+        let validity = chrono::Utc::now() + chrono::Duration::hours(24);
+        let rec = rust_ipns::Record::new(
+            keypair,
+            target.to_string().as_bytes(),
+            validity,
+            seq,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        ipfs.repo()
+            .data_store()
+            .put(mb.as_bytes(), &rec.encode().unwrap())
+            .await
+            .unwrap();
+        IpfsPath::from_str(&mb).unwrap()
+    }
+
+    #[tokio::test]
+    async fn resolve_ipns_recursive_handles_chains_cycles_and_depth_limit() {
+        let ipfs = DefaultIpfsBuilder::new()
+            .enable_memory_transport()
+            .start()
+            .await
+            .unwrap();
+
+        let target = IpfsPath::from_str("/ipfs/QmdfTbBqBPQ7VNxZEYEj14VmRuZBkqFbiwReogJgS1zR1n")
+            .unwrap();
+        let key_b = Keypair::generate_ed25519();
+        let key_c = Keypair::generate_ed25519();
+
+        // Chain: default -> key_b -> target
+        let path_b = put_local_record(&ipfs, &key_b, &target, 0).await;
+        let path_a = ipfs
+            .ipns()
+            .publish(None, &path_b, IpnsOption::Local)
+            .await
+            .unwrap();
+
+        // Non-recursive stops after one hop.
+        assert_eq!(ipfs.resolve_ipns(&path_a, false).await.unwrap(), path_b);
+        // Recursive follows the full chain to /ipfs/...
+        assert_eq!(ipfs.resolve_ipns(&path_a, true).await.unwrap(), target);
+
+        // Two-node cycle: default -> key_b -> default must error, not return an unresolved path.
+        let _ = put_local_record(&ipfs, &key_b, &path_a, 1).await;
+        let err = ipfs.resolve_ipns(&path_a, true).await.unwrap_err();
+        assert!(
+            err.to_string().contains("cycle"),
+            "expected cycle error, got: {err:#}"
+        );
+
+        // Expanding self-reference: key_c -> /ipns/<key_c>/sub hits max recursion depth.
+        let path_c_base = IpfsPath::from(key_c.public().to_peer_id());
+        let path_c_sub = path_c_base.sub_path("sub").unwrap();
+        let _ = put_local_record(&ipfs, &key_c, &path_c_sub, 0).await;
+        let err = ipfs.resolve_ipns(&path_c_base, true).await.unwrap_err();
+        assert!(
+            err.to_string().contains("maximum depth"),
+            "expected max depth error, got: {err:#}"
+        );
+
+        ipfs.exit_daemon().await;
+    }
 }
