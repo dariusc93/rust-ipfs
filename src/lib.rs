@@ -895,8 +895,11 @@ impl Ipfs {
 
     /// Returns all currently subscribed topics
     pub async fn pubsub_subscribed(&self) -> Result<Vec<String>, Error> {
-        // self.connexa.gossipsub().
-        unimplemented!()
+        let topics = self.connexa.gossipsub().subscribed().await?;
+        Ok(topics
+            .into_iter()
+            .map(gossipsub::TopicHash::into_string)
+            .collect())
     }
 
     /// Subscribe to a stream of request. If a protocol is not supplied,

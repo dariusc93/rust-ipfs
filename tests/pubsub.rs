@@ -28,9 +28,16 @@ async fn subscribe_only_once() {
 #[tokio::test]
 async fn resubscribe_after_unsubscribe() {
     let a = Node::new("test_node").await;
+    assert!(a.pubsub_subscribed().await.unwrap().is_empty());
+
     a.pubsub_subscribe("topic").await.unwrap();
+    assert_eq!(a.pubsub_subscribed().await.unwrap(), vec!["topic"]);
+
     a.pubsub_unsubscribe("topic").await.unwrap();
+    assert!(a.pubsub_subscribed().await.unwrap().is_empty());
+
     a.pubsub_subscribe("topic").await.unwrap();
+    assert_eq!(a.pubsub_subscribed().await.unwrap(), vec!["topic"]);
 }
 
 // #[tokio::test]
