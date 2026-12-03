@@ -291,17 +291,24 @@ impl IpfsContext {
                 let _ = ret.send(list);
             }
             IpfsEvent::AddBootstrapper(mut addr, ret) => {
-                let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() else {
+                if !swarm.behaviour().kademlia.is_enabled() {
                     let _ = ret.send(Err(anyhow!("kad protocol is disabled")));
+                    return;
+                }
+
+                let ret_addr = addr.clone();
+                let Some(peer_id) = addr.extract_peer_id() else {
+                    let _ = ret.send(Err(anyhow!("bootstrapper address must contain a peer id")));
                     return;
                 };
 
-                let ret_addr = addr.clone();
-
-                if self.bootstraps.insert(addr.clone())
-                    && let Some(peer_id) = addr.extract_peer_id()
-                {
-                    kad.add_address(&peer_id, addr.clone());
+                if self.bootstraps.insert(ret_addr.clone()) {
+                    swarm
+                        .behaviour_mut()
+                        .kademlia
+                        .as_mut()
+                        .expect("kad enabled")
+                        .add_address(&peer_id, addr.clone());
                     self.custom_behaviour(swarm).add_peer((peer_id, addr));
                     // the return value of add_address doesn't implement Debug
                     trace!(peer_id=%peer_id, "tried to add a bootstrapper");
@@ -309,49 +316,72 @@ impl IpfsContext {
                 let _ = ret.send(Ok(ret_addr));
             }
             IpfsEvent::RemoveBootstrapper(mut addr, ret) => {
-                let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() else {
+                if !swarm.behaviour().kademlia.is_enabled() {
                     let _ = ret.send(Err(anyhow!("kad protocol is disabled")));
                     return;
-                };
+                }
 
                 let result = addr.clone();
 
-                if self.bootstraps.remove(&addr) {
-                    if let Some(peer_id) = addr.extract_peer_id() {
-                        let prefix: Multiaddr = addr;
+                if !self.bootstraps.remove(&addr) {
+                    let _ = ret.send(Err(anyhow!("bootstrapper {result} not found")));
+                    return;
+                }
 
-                        if let Some(e) = kad.remove_address(&peer_id, &prefix) {
-                            info!(peer_id=%peer_id, status=?e.status, "removed bootstrapper");
-                        } else {
-                            warn!(peer_id=%peer_id, "attempted to remove an unknown bootstrapper");
-                        }
+                if let Some(peer_id) = addr.extract_peer_id() {
+                    let prefix: Multiaddr = addr;
+
+                    if let Some(e) = swarm
+                        .behaviour_mut()
+                        .kademlia
+                        .as_mut()
+                        .expect("kad enabled")
+                        .remove_address(&peer_id, &prefix)
+                    {
+                        info!(peer_id=%peer_id, status=?e.status, "removed bootstrapper");
+                    } else {
+                        warn!(peer_id=%peer_id, "attempted to remove an unknown bootstrapper");
                     }
 
-                    let _ = ret.send(Ok(result));
+                    self.custom_behaviour(swarm)
+                        .addressbook
+                        .remove_address(&peer_id, &prefix);
                 }
+
+                let _ = ret.send(Ok(result));
             }
             IpfsEvent::ClearBootstrappers(ret) => {
-                let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() else {
+                if !swarm.behaviour().kademlia.is_enabled() {
                     let _ = ret.send(Err(anyhow!("kad protocol is disabled")));
                     return;
-                };
+                }
 
                 let removed = self.bootstraps.drain().collect::<Vec<_>>();
                 let mut list = Vec::with_capacity(removed.len());
 
                 for mut addr_with_peer_id in removed {
-                    let priginal = addr_with_peer_id.clone();
+                    let original = addr_with_peer_id.clone();
                     let Some(peer_id) = addr_with_peer_id.extract_peer_id() else {
                         continue;
                     };
                     let prefix: Multiaddr = addr_with_peer_id;
 
-                    if let Some(e) = kad.remove_address(&peer_id, &prefix) {
+                    if let Some(e) = swarm
+                        .behaviour_mut()
+                        .kademlia
+                        .as_mut()
+                        .expect("kad enabled")
+                        .remove_address(&peer_id, &prefix)
+                    {
                         info!(peer_id=%peer_id, status=?e.status, "cleared bootstrapper");
-                        list.push(priginal);
                     } else {
-                        error!(peer_id=%peer_id, "attempted to clear an unknown bootstrapper");
+                        warn!(peer_id=%peer_id, "attempted to clear an unknown bootstrapper");
                     }
+
+                    self.custom_behaviour(swarm)
+                        .addressbook
+                        .remove_address(&peer_id, &prefix);
+                    list.push(original);
                 }
 
                 let _ = ret.send(Ok(list));

@@ -745,6 +745,13 @@ impl<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync + 'static> IpfsBuil
         let mut context = context::IpfsContext::new(&repo);
         context.repo_events.replace(repo_events);
         context.discovery_tx.replace(discovery_tx);
+        context.bootstraps.extend(
+            options
+                .bootstrap
+                .iter()
+                .filter(|addr| addr.iter().any(|p| matches!(p, crate::Protocol::P2p(_))))
+                .cloned(),
+        );
 
         #[cfg(feature = "gateway")]
         let (gateways, gateway_guard) = match options.gateway.take() {
@@ -861,15 +868,23 @@ impl<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync + 'static> IpfsBuil
                 context.prune_canceled_identify_waiters();
                 Poll::Pending
             })
-            .set_preload(|_, swarm, _, _| {
+            .set_preload(|_, swarm, _, context| {
                 for addr in listening_addrs {
                     if let Err(e) = swarm.listen_on(addr.clone()) {
                         tracing::error!(%addr, %e, "failed to listen on address");
                     }
                 }
 
-                for block in blocks {
-                    if let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() {
+                if let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() {
+                    for addr in &context.bootstraps {
+                        let mut addr = addr.clone();
+                        if let Some(peer_id) = crate::p2p::MultiaddrExt::extract_peer_id(&mut addr)
+                        {
+                            kad.add_address(&peer_id, addr);
+                        }
+                    }
+
+                    for block in blocks {
                         let key = RecordKey::from(block.hash().to_bytes());
                         if let Err(e) = kad.start_providing(key) {
                             match e {

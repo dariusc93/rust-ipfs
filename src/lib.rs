@@ -2088,4 +2088,63 @@ mod tests {
 
         ipfs.exit_daemon().await;
     }
+
+    #[tokio::test]
+    async fn bootstrapper_lifecycle_and_addressbook_cleanup() {
+        let peer_a = Keypair::generate_ed25519().public().to_peer_id();
+        let peer_b = Keypair::generate_ed25519().public().to_peer_id();
+        let addr_a: Multiaddr = format!("/ip4/127.0.0.1/tcp/4001/p2p/{peer_a}")
+            .parse()
+            .unwrap();
+        let addr_b: Multiaddr = format!("/ip4/127.0.0.1/tcp/4002/p2p/{peer_b}")
+            .parse()
+            .unwrap();
+        let addr_no_p2p: Multiaddr = "/ip4/127.0.0.1/tcp/4003".parse().unwrap();
+
+        let ipfs = crate::builder::DefaultIpfsBuilder::new()
+            .with_kademlia()
+            .enable_memory_transport()
+            .add_bootstrap(addr_a.clone())
+            .start()
+            .await
+            .unwrap();
+
+        // Builder-configured bootstrapper must be visible in get_bootstraps().
+        assert_eq!(ipfs.get_bootstraps().await.unwrap(), vec![addr_a.clone()]);
+
+        // Adding a bootstrapper without /p2p/<peer_id> must error cleanly.
+        assert!(ipfs.add_bootstrap(addr_no_p2p).await.is_err());
+        assert_eq!(ipfs.get_bootstraps().await.unwrap(), vec![addr_a.clone()]);
+
+        // Removing a missing bootstrapper must return a real error (not oneshot::Canceled).
+        let err = ipfs.remove_bootstrap(addr_b.clone()).await.unwrap_err();
+        assert!(
+            err.to_string().contains("not found"),
+            "unexpected error for missing bootstrapper: {err:#}"
+        );
+
+        // Removing an existing bootstrapper removes it from both bootstraps and addressbook.
+        assert_eq!(ipfs.remove_bootstrap(addr_a.clone()).await.unwrap(), addr_a);
+        assert!(ipfs.get_bootstraps().await.unwrap().is_empty());
+        assert!(
+            !ipfs
+                .remove_peer_address(peer_a, "/ip4/127.0.0.1/tcp/4001".parse().unwrap())
+                .await
+                .unwrap()
+        );
+
+        // clear_bootstrap clears bootstraps and removes them from addressbook too.
+        ipfs.add_bootstrap(addr_b.clone()).await.unwrap();
+        let cleared = ipfs.clear_bootstrap().await.unwrap();
+        assert_eq!(cleared, vec![addr_b]);
+        assert!(ipfs.get_bootstraps().await.unwrap().is_empty());
+        assert!(
+            !ipfs
+                .remove_peer_address(peer_b, "/ip4/127.0.0.1/tcp/4002".parse().unwrap())
+                .await
+                .unwrap()
+        );
+
+        ipfs.exit_daemon().await;
+    }
 }

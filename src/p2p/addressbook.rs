@@ -94,18 +94,26 @@ impl Behaviour {
     }
 
     pub fn remove_address(&mut self, peer_id: &PeerId, addr: &Multiaddr) -> bool {
-        if let Entry::Occupied(mut e) = self.peer_addresses.entry(*peer_id) {
-            let entry = e.get_mut();
-
-            if !entry.remove(addr) {
-                return false;
-            }
-
-            if entry.is_empty() {
-                e.remove();
-                self.dont_keep_peer_alive(peer_id);
-            }
+        let mut normalized = addr.clone();
+        if matches!(normalized.iter().last(), Some(Protocol::P2p(id)) if id == *peer_id) {
+            normalized.pop();
         }
+
+        let Entry::Occupied(mut e) = self.peer_addresses.entry(*peer_id) else {
+            return false;
+        };
+
+        let entry = e.get_mut();
+        if !entry.remove(&normalized) {
+            return false;
+        }
+
+        if entry.is_empty() {
+            e.remove();
+            self.dont_keep_peer_alive(peer_id);
+            self.clear_reconnect(peer_id);
+        }
+
         if let Some(waker) = self.waker.take() {
             waker.wake();
         }
@@ -114,6 +122,7 @@ impl Behaviour {
 
     pub fn remove_peer(&mut self, peer_id: &PeerId) -> bool {
         let removed = self.peer_addresses.remove(peer_id).is_some();
+        self.clear_reconnect(peer_id);
         if removed {
             self.dont_keep_peer_alive(peer_id);
             if let Some(waker) = self.waker.take() {
@@ -121,6 +130,12 @@ impl Behaviour {
             }
         }
         removed
+    }
+
+    fn clear_reconnect(&mut self, peer_id: &PeerId) {
+        self.can_reconnect.remove(peer_id);
+        self.peer_reconnect_attempts.remove(peer_id);
+        self.reconnect_peers.remove(peer_id);
     }
 
     pub fn contains(&self, peer_id: &PeerId, addr: &Multiaddr) -> bool {
@@ -273,8 +288,7 @@ impl Behaviour {
         match error {
             DialError::LocalPeerId { .. } => {
                 tracing::error!(%peer_id, %connection_id, "local peer id is not allowed to dial");
-                self.reconnect_peers.remove(&peer_id);
-                self.peer_reconnect_attempts.remove(&peer_id);
+                self.clear_reconnect(&peer_id);
                 self.peer_keepalive.remove(&peer_id);
                 self.peer_addresses.remove(&peer_id);
                 return;
@@ -289,8 +303,7 @@ impl Behaviour {
             DialError::Aborted => {}
             DialError::WrongPeerId { .. } => {
                 tracing::error!(%peer_id, %connection_id, "wrong peer id");
-                self.reconnect_peers.remove(&peer_id);
-                self.peer_reconnect_attempts.remove(&peer_id);
+                self.clear_reconnect(&peer_id);
                 self.peer_keepalive.remove(&peer_id);
                 self.peer_addresses.remove(&peer_id);
                 return;
@@ -612,6 +625,57 @@ mod test {
             assert_eq!(addr, addr2);
         }
         Ok(())
+    }
+
+    #[test]
+    fn remove_address_and_remove_peer_handle_unknown_and_clear_reconnect() {
+        use super::{Delay, Protocol};
+
+        let mut book = super::Behaviour::default();
+        let peer = PeerId::random();
+        let unknown = PeerId::random();
+        let addr: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+        let addr_with_p2p = addr.clone().with(Protocol::P2p(peer));
+
+        // Unknown peer must return false, not true.
+        assert!(!book.remove_address(&unknown, &addr));
+        assert!(!book.remove_peer(&unknown));
+
+        book.add_address(
+            AddPeerOpt::with_peer_id(peer)
+                .add_address(addr.clone())
+                .keepalive()
+                .reconnect(Duration::from_secs(5), 3),
+        );
+        book.peer_reconnect_attempts.insert(peer, 1);
+        book.reconnect_peers
+            .insert(peer, Delay::new(Duration::from_secs(5)));
+
+        // Removing via full /p2p/<peer> multiaddr matches normalized stored address and clears state.
+        assert!(book.remove_address(&peer, &addr_with_p2p));
+        assert!(!book.remove_address(&peer, &addr));
+        assert!(!book.peer_keepalive.contains(&peer));
+        assert!(!book.can_reconnect.contains_key(&peer));
+        assert!(!book.peer_reconnect_attempts.contains_key(&peer));
+        assert!(!book.reconnect_peers.contains_key(&peer));
+
+        // Same cleanup via remove_peer.
+        book.add_address(
+            AddPeerOpt::with_peer_id(peer)
+                .add_address(addr)
+                .keepalive()
+                .reconnect(Duration::from_secs(5), 3),
+        );
+        book.peer_reconnect_attempts.insert(peer, 2);
+        book.reconnect_peers
+            .insert(peer, Delay::new(Duration::from_secs(5)));
+
+        assert!(book.remove_peer(&peer));
+        assert!(!book.remove_peer(&peer));
+        assert!(!book.peer_keepalive.contains(&peer));
+        assert!(!book.can_reconnect.contains_key(&peer));
+        assert!(!book.peer_reconnect_attempts.contains_key(&peer));
+        assert!(!book.reconnect_peers.contains_key(&peer));
     }
 
     async fn build_swarm(
