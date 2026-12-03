@@ -1546,8 +1546,13 @@ impl Ipfs {
 
         self.connexa.shutdown();
 
-        // terminate task that handles GC
+        // Terminate background tasks even if another clone of `Ipfs` is still held.
         self._gc_guard.abort();
+        self._discovery_guard.abort();
+        #[cfg(feature = "gateway")]
+        self._gateway_guard.abort();
+        #[cfg(feature = "routing")]
+        self._routing_guard.abort();
         // give back to the runtime to process anything in the background
         async_rt::task::yield_now().await;
     }
@@ -2146,5 +2151,54 @@ mod tests {
         );
 
         ipfs.exit_daemon().await;
+    }
+
+    #[tokio::test]
+    async fn exit_daemon_aborts_all_background_guards() {
+        let mut builder = crate::builder::DefaultIpfsBuilder::new()
+            .enable_memory_transport()
+            .with_gc(crate::repo::GCConfig::default());
+        #[cfg(feature = "gateway")]
+        {
+            builder = builder.enable_gateway_retrieval(["https://gateway.example"]);
+        }
+        #[cfg(feature = "routing")]
+        {
+            builder = builder.enable_delegated_routing(["https://router.example"]);
+        }
+
+        let ipfs = builder.start().await.unwrap();
+        let clone = ipfs.clone();
+
+        assert!(!clone._gc_guard.is_finished());
+        assert!(!clone._discovery_guard.is_finished());
+        #[cfg(feature = "gateway")]
+        assert!(!clone._gateway_guard.is_finished());
+        #[cfg(feature = "routing")]
+        assert!(!clone._routing_guard.is_finished());
+
+        ipfs.exit_daemon().await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut all_done =
+                clone._gc_guard.is_finished() && clone._discovery_guard.is_finished();
+            #[cfg(feature = "gateway")]
+            {
+                all_done &= clone._gateway_guard.is_finished();
+            }
+            #[cfg(feature = "routing")]
+            {
+                all_done &= clone._routing_guard.is_finished();
+            }
+            if all_done {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background guards did not finish after exit_daemon"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
