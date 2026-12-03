@@ -656,6 +656,7 @@ impl<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync + 'static> IpfsBuil
         repo.init().instrument(init_span.clone()).await?;
 
         let repo_events = repo.initialize_channel();
+        repo.set_provider(options.provider);
 
         //Note: If `All` or `Pinned` are used, we would have to auto adjust the amount of
         //      provider records by adding the amount of blocks to the config.
@@ -671,9 +672,18 @@ impl<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync + 'static> IpfsBuil
                     .await
             }
             RepoProvider::Roots => {
-                //TODO: Scan blockstore for root unixfs blocks
-                warn!("RepoProvider::Roots is not implemented... ignoring...");
-                vec![]
+                // TODO: For now we will scan through the pin store, but ideally we want to scan through the block store
+                //       for root unixfs blocks
+                let mut roots = HashSet::new();
+                for mode in [crate::PinMode::Recursive, crate::PinMode::Direct] {
+                    let mut pins = repo.list_pins(Some(mode)).await;
+                    while let Some(result) = pins.next().await {
+                        if let Ok((cid, _)) = result {
+                            roots.insert(cid);
+                        }
+                    }
+                }
+                roots.into_iter().collect()
             }
         };
 
@@ -743,6 +753,7 @@ impl<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync + 'static> IpfsBuil
         let (discovery_tx, discovery_rx) = futures::channel::mpsc::channel::<Cid>(256);
 
         let mut context = context::IpfsContext::new(&repo);
+        context.provider = options.provider;
         context.repo_events.replace(repo_events);
         context.discovery_tx.replace(discovery_tx);
         context.bootstraps.extend(
@@ -856,13 +867,8 @@ impl<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync + 'static> IpfsBuil
                 }
             })
             .set_pollable_callback(|cx, swarm, _, context| {
-                let custom = swarm
-                    .behaviour_mut()
-                    .custom
-                    .as_mut()
-                    .expect("behaviour enabled");
                 while let Poll::Ready(Some(event)) = context.repo_events.poll_next_unpin(cx) {
-                    context.handle_repo_event(custom, event);
+                    context.handle_repo_event(swarm, event);
                 }
                 context.flush_retrieval_queues(cx);
                 context.prune_canceled_identify_waiters();
@@ -888,8 +894,15 @@ impl<C: NetworkBehaviour<ToSwarm = Infallible> + Send + Sync + 'static> IpfsBuil
                         let key = RecordKey::from(block.hash().to_bytes());
                         if let Err(e) = kad.start_providing(key) {
                             match e {
-                                connexa::prelude::dht::store::Error::MaxProvidedKeys => break,
-                                _ => unreachable!(),
+                                connexa::prelude::dht::store::Error::MaxProvidedKeys => {
+                                    tracing::warn!(
+                                        "reached max provided keys limit; stopping initial preload"
+                                    );
+                                    break;
+                                }
+                                e => {
+                                    tracing::warn!(%block, %e, "failed to start providing block");
+                                }
                             }
                         }
                     }

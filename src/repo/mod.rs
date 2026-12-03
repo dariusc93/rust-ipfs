@@ -459,6 +459,7 @@ pub(crate) struct RepoInner<S: RepoTypes> {
     block_store: S::TBlockStore,
     data_store: S::TDataStore,
     events: RwLock<Option<Sender<RepoEvent>>>,
+    provider: RwLock<crate::RepoProvider>,
     pub(crate) subscriptions: Mutex<SubscriptionsMap>,
     subscription_registered: tokio::sync::Notify,
     lockfile: S::TLock,
@@ -512,6 +513,10 @@ pub enum RepoEvent {
     NewBlock(Block),
     /// Signals the removal of a block.
     RemovedBlock(Cid),
+    /// Signals that a block should be provided on the DHT.
+    ProvideBlock(Cid),
+    /// Signals that a block should no longer be provided on the DHT.
+    StopProvidingBlock(Cid),
 }
 
 impl Repo<DefaultStorage> {
@@ -579,6 +584,7 @@ impl<S: RepoTypes> Repo<S> {
             block_store,
             data_store,
             events: Default::default(),
+            provider: Default::default(),
             subscriptions: Default::default(),
             subscription_registered: Default::default(),
             lockfile,
@@ -816,6 +822,44 @@ impl<S: RepoTypes> Repo<S> {
         self.inner.events.read().clone()
     }
 
+    pub(crate) fn set_provider(&self, provider: crate::RepoProvider) {
+        *self.inner.provider.write() = provider;
+    }
+
+    fn provider(&self) -> crate::RepoProvider {
+        *self.inner.provider.read()
+    }
+
+    async fn notify_removed_blocks(&self, cids: &[Cid]) {
+        if let Some(mut events) = self.repo_channel() {
+            for cid in cids {
+                if events.send(RepoEvent::RemovedBlock(*cid)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn notify_provide_blocks(&self, cids: impl IntoIterator<Item = Cid>) {
+        if let Some(mut events) = self.repo_channel() {
+            for cid in cids {
+                if events.send(RepoEvent::ProvideBlock(cid)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn notify_stop_providing_blocks(&self, cids: impl IntoIterator<Item = Cid>) {
+        if let Some(mut events) = self.repo_channel() {
+            for cid in cids {
+                if events.send(RepoEvent::StopProvidingBlock(cid)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
     pub async fn init(&self) -> Result<(), Error> {
         //Avoid initializing again
         if self.inner.initialized.load(Ordering::SeqCst) {
@@ -928,12 +972,7 @@ impl<S: RepoTypes> Repo<S> {
             }
         }
 
-        for cid in &report.removed_blocks {
-            // notify ipfs task about the removed blocks
-            if let Some(mut events) = self.repo_channel() {
-                let _ = events.send(RepoEvent::RemovedBlock(*cid)).await;
-            }
-        }
+        self.notify_removed_blocks(&report.removed_blocks).await;
         report.into_result()
     }
 
@@ -1056,7 +1095,14 @@ impl<S: RepoTypes> Repo<S> {
 
     /// Inserts a direct pin for a `Cid`.
     pub(crate) async fn insert_direct_pin(&self, cid: &Cid) -> Result<(), Error> {
-        self.inner.data_store.insert_direct_pin(cid).await
+        self.inner.data_store.insert_direct_pin(cid).await?;
+        if matches!(
+            self.provider(),
+            crate::RepoProvider::Pinned | crate::RepoProvider::Roots
+        ) {
+            self.notify_provide_blocks([*cid]).await;
+        }
+        Ok(())
     }
 
     /// Inserts a recursive pin for a `Cid`.
@@ -1065,13 +1111,43 @@ impl<S: RepoTypes> Repo<S> {
         cid: &Cid,
         refs: References<'_>,
     ) -> Result<(), Error> {
-        self.inner.data_store.insert_recursive_pin(cid, refs).await
+        match self.provider() {
+            crate::RepoProvider::Pinned if self.repo_channel().is_some() => {
+                let collected = refs.try_collect::<Vec<_>>().await?;
+                let replay = stream::iter(collected.iter().copied().map(Ok)).boxed();
+                self.inner
+                    .data_store
+                    .insert_recursive_pin(cid, replay)
+                    .await?;
+                self.notify_provide_blocks(std::iter::once(*cid).chain(collected))
+                    .await;
+            }
+            crate::RepoProvider::Roots => {
+                self.inner.data_store.insert_recursive_pin(cid, refs).await?;
+                self.notify_provide_blocks([*cid]).await;
+            }
+            _ => {
+                self.inner.data_store.insert_recursive_pin(cid, refs).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Removes a direct pin for a `Cid`.
     pub(crate) async fn remove_direct_pin(&self, cid: &Cid) -> Result<(), Error> {
         self.inner.data_store.remove_direct_pin(cid).await?;
         self.request_gc();
+        match self.provider() {
+            crate::RepoProvider::Roots => {
+                self.notify_stop_providing_blocks([*cid]).await;
+            }
+            crate::RepoProvider::Pinned => {
+                if !self.is_pinned(cid).await? {
+                    self.notify_stop_providing_blocks([*cid]).await;
+                }
+            }
+            crate::RepoProvider::None | crate::RepoProvider::All => {}
+        }
         Ok(())
     }
 
@@ -1081,12 +1157,40 @@ impl<S: RepoTypes> Repo<S> {
         cid: &Cid,
         refs: References<'_>,
     ) -> Result<(), Error> {
-        // FIXME: not really sure why is there not an easier way to to transfer control
-        self.inner
-            .data_store
-            .remove_recursive_pin(cid, refs)
-            .await?;
-        self.request_gc();
+        match self.provider() {
+            crate::RepoProvider::Pinned if self.repo_channel().is_some() => {
+                let collected = refs.try_collect::<Vec<_>>().await?;
+                let replay = stream::iter(collected.iter().copied().map(Ok)).boxed();
+                self.inner
+                    .data_store
+                    .remove_recursive_pin(cid, replay)
+                    .await?;
+                self.request_gc();
+                let mut unpinned = Vec::new();
+                for candidate in std::iter::once(*cid).chain(collected) {
+                    if !self.is_pinned(&candidate).await? {
+                        unpinned.push(candidate);
+                    }
+                }
+                self.notify_stop_providing_blocks(unpinned).await;
+            }
+            crate::RepoProvider::Roots => {
+                self.inner
+                    .data_store
+                    .remove_recursive_pin(cid, refs)
+                    .await?;
+                self.request_gc();
+                self.notify_stop_providing_blocks([*cid]).await;
+            }
+            _ => {
+                // FIXME: not really sure why is there not an easier way to to transfer control
+                self.inner
+                    .data_store
+                    .remove_recursive_pin(cid, refs)
+                    .await?;
+                self.request_gc();
+            }
+        }
         Ok(())
     }
 
@@ -1115,58 +1219,69 @@ impl<S: RepoTypes> Repo<S> {
             return Ok(None);
         }
 
-        let started = web_time::Instant::now();
-        let (_guard, guard_waits) = match self.inner.gclock.try_write() {
-            Ok(guard) => (guard, 0usize),
-            Err(_) => (self.inner.gclock.write().await, 1usize),
-        };
-        let guard_wait_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let result = {
+            let started = web_time::Instant::now();
+            let (_guard, guard_waits) = match self.inner.gclock.try_write() {
+                Ok(guard) => (guard, 0usize),
+                Err(_) => (self.inner.gclock.write().await, 1usize),
+            };
+            let guard_wait_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-        match self.cleanup_locked(trigger, refresh).await {
-            Ok(Some(report)) => {
-                let failures = report.removal.failed_count();
-                if failures > 0 {
+            match self.cleanup_locked(trigger, refresh).await {
+                Ok(Some(report)) => {
+                    let failures = report.removal.failed_count();
+                    if failures > 0 {
+                        self.inner.gc_total_size.lock().take();
+                        tracing::error!(
+                            ?trigger,
+                            guard_waits,
+                            guard_wait_ms,
+                            reclaimed_bytes = report.reclaimed_bytes,
+                            removed_blocks = report.removal.removed_blocks.len(),
+                            failures,
+                            errors = ?report.removal.errors,
+                            "gc cleanup failed"
+                        );
+                    } else {
+                        tracing::debug!(
+                            ?trigger,
+                            guard_waits,
+                            guard_wait_ms,
+                            reclaimed_bytes = report.reclaimed_bytes,
+                            removed_blocks = report.removal.removed_blocks.len(),
+                            failures,
+                            "gc cleanup finished"
+                        );
+                    }
+                    Ok(Some(report.removal))
+                }
+                Ok(None) => {
+                    tracing::debug!(?trigger, guard_waits, guard_wait_ms, "gc cleanup skipped");
+                    Ok(None)
+                }
+                Err(error) => {
                     self.inner.gc_total_size.lock().take();
                     tracing::error!(
                         ?trigger,
                         guard_waits,
                         guard_wait_ms,
-                        reclaimed_bytes = report.reclaimed_bytes,
-                        removed_blocks = report.removal.removed_blocks.len(),
-                        failures,
-                        errors = ?report.removal.errors,
+                        failures = 1,
+                        %error,
+                        cause = %error.root_cause(),
                         "gc cleanup failed"
                     );
-                } else {
-                    tracing::debug!(
-                        ?trigger,
-                        guard_waits,
-                        guard_wait_ms,
-                        reclaimed_bytes = report.reclaimed_bytes,
-                        removed_blocks = report.removal.removed_blocks.len(),
-                        failures,
-                        "gc cleanup finished"
-                    );
+                    Err(error)
                 }
-                report.removal.into_result().map(Some)
             }
-            Ok(None) => {
-                tracing::debug!(?trigger, guard_waits, guard_wait_ms, "gc cleanup skipped");
-                Ok(None)
+        };
+
+        match result {
+            Ok(Some(removal)) => {
+                self.notify_removed_blocks(&removal.removed_blocks).await;
+                removal.into_result().map(Some)
             }
-            Err(error) => {
-                self.inner.gc_total_size.lock().take();
-                tracing::error!(
-                    ?trigger,
-                    guard_waits,
-                    guard_wait_ms,
-                    failures = 1,
-                    %error,
-                    cause = %error.root_cause(),
-                    "gc cleanup failed"
-                );
-                Err(error)
-            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 

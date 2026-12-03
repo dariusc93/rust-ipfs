@@ -12,7 +12,7 @@ use pollable_map::optional::Optional;
 use crate::{p2p, p2p::MultiaddrExt};
 
 use crate::repo::{Repo, RepoEvent};
-use crate::{IpfsEvent, PeerIdentityLookup, config::BOOTSTRAP_NODES};
+use crate::{IpfsEvent, PeerIdentityLookup, RecordKey, RepoProvider, config::BOOTSTRAP_NODES};
 
 use ipld_core::cid::Cid;
 use std::collections::{HashMap, HashSet};
@@ -32,6 +32,7 @@ use connexa::prelude::{Multiaddr, PeerId};
 pub struct IpfsContext {
     pub repo_events: Optional<Receiver<RepoEvent>>,
     pub repo: Repo<DefaultStorage>,
+    pub provider: RepoProvider,
     pub bootstraps: HashSet<Multiaddr>,
     pub find_peer_identify: HashMap<PeerId, Vec<oneshot::Sender<anyhow::Result<Info>>>>,
     pub discovery_tx: Option<Sender<Cid>>,
@@ -47,6 +48,7 @@ impl Default for IpfsContext {
         Self {
             repo_events: Default::default(),
             repo: Repo::new_memory(),
+            provider: RepoProvider::None,
             bootstraps: Default::default(),
             find_peer_identify: Default::default(),
             discovery_tx: None,
@@ -64,6 +66,7 @@ impl IpfsContext {
         Self {
             repo_events: Default::default(),
             repo: repo.clone(),
+            provider: RepoProvider::None,
             bootstraps: Default::default(),
             find_peer_identify: Default::default(),
             discovery_tx: None,
@@ -429,13 +432,18 @@ impl IpfsContext {
 
     pub(crate) fn handle_repo_event<N: NetworkBehaviour>(
         &mut self,
-        custom: &mut p2p::Behaviour<N>,
+        swarm: &mut Swarm<ConnexaBehaviour<p2p::Behaviour<N>, MemoryStore>>,
         event: RepoEvent,
     ) where
         N::ToSwarm: Debug,
     {
         match event {
             RepoEvent::WantBlock(cids, peers, timeout) => {
+                let custom = swarm
+                    .behaviour_mut()
+                    .custom
+                    .as_mut()
+                    .expect("behaviour enabled");
                 let Some(bs) = custom.bitswap.as_mut() else {
                     for cid in cids {
                         self.enqueue_gateway_retrieval(cid);
@@ -457,19 +465,52 @@ impl IpfsContext {
                     .is_some_and(|waiters| !waiters.is_empty());
                 if !still_wanted {
                     self.cancel_pending_retrieval(&cid);
+                    let custom = swarm
+                        .behaviour_mut()
+                        .custom
+                        .as_mut()
+                        .expect("behaviour enabled");
                     if let Some(bs) = custom.bitswap.as_mut() {
                         bs.cancel(cid);
                     }
                 }
             }
             RepoEvent::NewBlock(block) => {
-                self.cancel_pending_retrieval(block.cid());
-                let Some(bs) = custom.bitswap.as_mut() else {
-                    return;
-                };
-                bs.notify_new_blocks([*block.cid()]);
+                let cid = *block.cid();
+                self.cancel_pending_retrieval(&cid);
+                if let Some(bs) = swarm
+                    .behaviour_mut()
+                    .custom
+                    .as_mut()
+                    .expect("behaviour enabled")
+                    .bitswap
+                    .as_mut()
+                {
+                    bs.notify_new_blocks([cid]);
+                }
+                if self.provider == RepoProvider::All
+                    && let Some(kad) = swarm.behaviour_mut().kademlia.as_mut()
+                {
+                    let key = RecordKey::from(cid.hash().to_bytes());
+                    if let Err(e) = kad.start_providing(key) {
+                        tracing::warn!(%cid, %e, "failed to start providing block");
+                    }
+                }
             }
-            RepoEvent::RemovedBlock(_) => {}
+            RepoEvent::RemovedBlock(cid) | RepoEvent::StopProvidingBlock(cid) => {
+                if let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() {
+                    let key = RecordKey::from(cid.hash().to_bytes());
+                    kad.stop_providing(&key);
+                }
+            }
+            RepoEvent::ProvideBlock(cid) => {
+                if let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() {
+                    let key = RecordKey::from(cid.hash().to_bytes());
+                    if let Err(e) = kad.start_providing(key) {
+                        tracing::warn!(%cid, %e, "failed to start providing block");
+                    }
+                }
+            }
         }
     }
 }

@@ -8,8 +8,6 @@ use crate::{IntoAddPeerOpt, IpfsOptions};
 
 use crate::repo::Repo;
 
-use ipld_core::cid::Cid;
-
 use connexa::prelude::dht::Record;
 use connexa::prelude::identity::{Keypair, PublicKey};
 #[cfg(not(target_arch = "wasm32"))]
@@ -287,15 +285,6 @@ where
 
     pub fn addrs(&self) -> Vec<(PeerId, Vec<Multiaddr>)> {
         self.peerbook.connected_peers_addrs().collect()
-    }
-
-    // TODO
-    pub fn stop_providing_block(&mut self, cid: &Cid) {
-        info!("Finished providing block {}", cid.to_string());
-        let _key = cid.hash().to_bytes();
-        // if let Some(kad) = self.kademlia.as_mut() {
-        //     kad.stop_providing(&key.into());
-        // }
     }
 
     pub fn supported_protocols(&self) -> Vec<String> {

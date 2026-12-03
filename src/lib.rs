@@ -181,7 +181,7 @@ pub enum RepoProvider {
     /// Provide pinned blocks
     Pinned,
 
-    /// Provide root blocks only (Currently NO-OP)
+    /// Provide root (direct and recursive) pinned blocks only
     Roots,
 }
 
@@ -1202,6 +1202,20 @@ impl Ipfs {
         self.connexa.dht().provide(key).await.map_err(Into::into)
     }
 
+    /// Stops announcing the node as a provider of a block with the given Cid.
+    pub async fn stop_providing(&self, cid: Cid) -> Result<(), Error> {
+        self.dht_stop_providing(cid).await
+    }
+
+    /// Stops announcing the node as a provider of a given key.
+    pub async fn dht_stop_providing(&self, key: impl ToRecordKey) -> Result<(), Error> {
+        self.connexa
+            .dht()
+            .stop_provide(key)
+            .await
+            .map_err(Into::into)
+    }
+
     /// Fetches the block, and, if set, recursively walk the graph loading all the blocks to the blockstore.
     pub fn fetch(&self, cid: &Cid) -> RepoFetch<DefaultStorage> {
         self.repo.fetch(cid).span(self.span.clone())
@@ -2218,5 +2232,207 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    async fn is_locally_providing(ipfs: &Ipfs, local_peer: PeerId, cid: Cid) -> bool {
+        let Ok(mut stream) = ipfs.get_providers(cid).await else {
+            return false;
+        };
+        while let Some(item) = stream.next().await {
+            if let Ok(providers) = item
+                && providers.contains(&local_peer)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn assert_locally_providing(ipfs: &Ipfs, local_peer: PeerId, cid: Cid, expected: bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if is_locally_providing(ipfs, local_peer, cid).await == expected {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected local provider state for {cid} to be {expected}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_block_gc_and_stop_providing_clear_dht_provider_records() {
+        use multihash_codetable::{Code, MultihashDigest};
+
+        let ipfs = crate::builder::DefaultIpfsBuilder::new()
+            .with_kademlia()
+            .enable_memory_transport()
+            .set_provider(RepoProvider::All)
+            .start()
+            .await
+            .unwrap();
+        let local_peer = ipfs.keypair().public().to_peer_id();
+
+        let make_block = |data: &[u8]| {
+            let cid = Cid::new_v1(0x55, Code::Sha2_256.digest(data));
+            Block::new(cid, data.to_vec()).unwrap()
+        };
+
+        let b1 = make_block(b"remove-block-stops-providing");
+        let b2 = make_block(b"gc-stops-providing");
+        let b3 = make_block(b"explicit-stop-providing");
+
+        let cid1 = ipfs.put_block(&b1).await.unwrap();
+        let cid2 = ipfs.put_block(&b2).await.unwrap();
+        let cid3 = ipfs.put_block(&b3).await.unwrap();
+
+        assert_locally_providing(&ipfs, local_peer, cid1, true).await;
+        assert_locally_providing(&ipfs, local_peer, cid2, true).await;
+        assert_locally_providing(&ipfs, local_peer, cid3, true).await;
+
+        // Explicit remove_block must stop providing.
+        ipfs.remove_block(cid1, false).await.unwrap();
+        assert_locally_providing(&ipfs, local_peer, cid1, false).await;
+
+        // Explicit stop_providing API must stop providing without deleting the block.
+        ipfs.stop_providing(cid3).await.unwrap();
+        assert_locally_providing(&ipfs, local_peer, cid3, false).await;
+        assert!(ipfs.repo().contains(&cid3).await.unwrap());
+
+        // Pin b3 so GC removes only b2, and GC must stop providing b2.
+        ipfs.insert_pin(cid3).await.unwrap();
+        let removed = ipfs.gc().await.unwrap();
+        assert!(removed.contains(&cid2));
+        assert_locally_providing(&ipfs, local_peer, cid2, false).await;
+
+        ipfs.exit_daemon().await;
+    }
+
+    #[tokio::test]
+    async fn repo_provider_roots_preloads_and_tracks_only_root_pins() {
+        use ipld_core::codec::Codec;
+        use multihash_codetable::{Code, MultihashDigest};
+        use serde_ipld_dagcbor::codec::DagCborCodec;
+
+        let make_raw = |data: &[u8]| {
+            let cid = Cid::new_v1(0x55, Code::Sha2_256.digest(data));
+            Block::new(cid, data.to_vec()).unwrap()
+        };
+        let make_cbor = |ipld: &Ipld| {
+            let data = DagCborCodec::encode_to_vec(ipld).unwrap();
+            let cid = Cid::new_v1(0x71, Code::Sha2_256.digest(&data));
+            Block::new(cid, data).unwrap()
+        };
+
+        // Pre-populate a repo before starting Ipfs to test startup preload.
+        let repo = Repo::new_memory();
+        let child = make_raw(b"startup-child");
+        let root = make_cbor(&Ipld::List(vec![Ipld::Link(*child.cid())]));
+        let direct = make_raw(b"startup-direct");
+        let unpinned = make_raw(b"startup-unpinned");
+
+        repo.put_block(&child).await.unwrap();
+        repo.put_block(&root).await.unwrap();
+        repo.put_block(&direct).await.unwrap();
+        repo.put_block(&unpinned).await.unwrap();
+        repo.pin(root.cid()).recursive().await.unwrap();
+        repo.pin(direct.cid()).await.unwrap();
+
+        let ipfs = crate::builder::DefaultIpfsBuilder::new()
+            .set_repo(&repo)
+            .with_kademlia()
+            .enable_memory_transport()
+            .set_provider(RepoProvider::Roots)
+            .start()
+            .await
+            .unwrap();
+        let local_peer = ipfs.keypair().public().to_peer_id();
+
+        // Startup preload provides recursive root and direct pin, but not indirect child or unpinned.
+        assert_locally_providing(&ipfs, local_peer, *root.cid(), true).await;
+        assert_locally_providing(&ipfs, local_peer, *direct.cid(), true).await;
+        assert_locally_providing(&ipfs, local_peer, *child.cid(), false).await;
+        assert_locally_providing(&ipfs, local_peer, *unpinned.cid(), false).await;
+
+        // Runtime recursive pin provides only the root, not its child.
+        let child2 = make_raw(b"runtime-child");
+        let root2 = make_cbor(&Ipld::List(vec![Ipld::Link(*child2.cid())]));
+        ipfs.put_block(&child2).await.unwrap();
+        ipfs.put_block(&root2).await.unwrap();
+        ipfs.insert_pin(*root2.cid()).recursive().await.unwrap();
+
+        assert_locally_providing(&ipfs, local_peer, *root2.cid(), true).await;
+        assert_locally_providing(&ipfs, local_peer, *child2.cid(), false).await;
+
+        // Unpinning stops providing the root.
+        ipfs.remove_pin(*root2.cid()).recursive().await.unwrap();
+        assert_locally_providing(&ipfs, local_peer, *root2.cid(), false).await;
+
+        ipfs.remove_pin(*direct.cid()).await.unwrap();
+        assert_locally_providing(&ipfs, local_peer, *direct.cid(), false).await;
+
+        ipfs.exit_daemon().await;
+    }
+
+    #[tokio::test]
+    async fn repo_provider_pinned_tracks_shared_indirect_pins_across_unpin() {
+        use ipld_core::codec::Codec;
+        use multihash_codetable::{Code, MultihashDigest};
+        use serde_ipld_dagcbor::codec::DagCborCodec;
+
+        let make_raw = |data: &[u8]| {
+            let cid = Cid::new_v1(0x55, Code::Sha2_256.digest(data));
+            Block::new(cid, data.to_vec()).unwrap()
+        };
+        let make_cbor = |ipld: &Ipld| {
+            let data = DagCborCodec::encode_to_vec(ipld).unwrap();
+            let cid = Cid::new_v1(0x71, Code::Sha2_256.digest(&data));
+            Block::new(cid, data).unwrap()
+        };
+
+        let ipfs = crate::builder::DefaultIpfsBuilder::new()
+            .with_kademlia()
+            .enable_memory_transport()
+            .set_provider(RepoProvider::Pinned)
+            .start()
+            .await
+            .unwrap();
+        let local_peer = ipfs.keypair().public().to_peer_id();
+
+        let shared_child = make_raw(b"shared-child");
+        let root_a = make_cbor(&Ipld::List(vec![
+            Ipld::String("a".into()),
+            Ipld::Link(*shared_child.cid()),
+        ]));
+        let root_b = make_cbor(&Ipld::List(vec![
+            Ipld::String("b".into()),
+            Ipld::Link(*shared_child.cid()),
+        ]));
+
+        ipfs.put_block(&shared_child).await.unwrap();
+        ipfs.put_block(&root_a).await.unwrap();
+        ipfs.put_block(&root_b).await.unwrap();
+
+        ipfs.insert_pin(*root_a.cid()).recursive().await.unwrap();
+        ipfs.insert_pin(*root_b.cid()).recursive().await.unwrap();
+
+        assert_locally_providing(&ipfs, local_peer, *root_a.cid(), true).await;
+        assert_locally_providing(&ipfs, local_peer, *root_b.cid(), true).await;
+        assert_locally_providing(&ipfs, local_peer, *shared_child.cid(), true).await;
+
+        // Unpinning root_a stops providing root_a, while shared_child remains provided via root_b.
+        ipfs.remove_pin(*root_a.cid()).recursive().await.unwrap();
+        assert_locally_providing(&ipfs, local_peer, *root_a.cid(), false).await;
+        assert_locally_providing(&ipfs, local_peer, *shared_child.cid(), true).await;
+        assert_locally_providing(&ipfs, local_peer, *root_b.cid(), true).await;
+
+        // Unpinning root_b stops providing both root_b and shared_child.
+        ipfs.remove_pin(*root_b.cid()).recursive().await.unwrap();
+        assert_locally_providing(&ipfs, local_peer, *root_b.cid(), false).await;
+        assert_locally_providing(&ipfs, local_peer, *shared_child.cid(), false).await;
+
+        ipfs.exit_daemon().await;
     }
 }
