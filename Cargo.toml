@@ -71,7 +71,7 @@ prost = "0.14"
 prost-codec = "0.4.0"
 other-error = "0.1.1"
 rand = "0.10.2"
-rcgen = { version = "0.13.2", features = ["pem", "x509-parser"] }
+rcgen = { version = "0.14.10", features = ["pem", "x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 rust-ipns = { version = "0.9.0", path = "packages/rust-ipns", default-features = false }
 rust-unixfs = { version = "0.6.0", path = "unixfs" }
